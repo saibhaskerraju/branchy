@@ -40,6 +40,12 @@ Repository = "https://github.com/saibhaskerraju/branchy"
 Issues = "https://github.com/saibhaskerraju/branchy/issues"
 Changelog = "https://github.com/saibhaskerraju/branchy/blob/master/CHANGELOG.md"
 
+[project.optional-dependencies]
+langgraph = [
+    "langchain-core>=1.0",
+    "langgraph>=1.0",
+]
+
 [tool.setuptools]
 package-dir = {"" = "src"}
 
@@ -50,7 +56,11 @@ where = ["src"]
 "branchy.router" = ["data/*"]
 
 [dependency-groups]
-dev = ["pytest>=8"]
+dev = [
+    "langchain-core>=1.0",
+    "langgraph>=1.0",
+    "pytest>=8",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

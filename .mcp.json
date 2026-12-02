@@ -3,6 +3,10 @@
     "arxiv-mcp-server": {
       "command": "uv",
       "args": ["tool", "run", "arxiv-mcp-server"]
+    },
+    "langchain-docs": {
+      "type": "http",
+      "url": "https://docs.langchain.com/mcp"
     }
   }
 }
