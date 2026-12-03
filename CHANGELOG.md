@@ -5,6 +5,14 @@ All notable changes to this project are documented here. The format follows
 [Semantic Versioning](https://semver.org/). While the version is below 1.0,
 minor versions may contain breaking changes.
 
+## [Unreleased]
+
+### Fixed
+
+- A failed save (for example, two write conflicts in a row) no longer leaves the
+  unsaved turn in the in-memory tree. The chat reloads the stored tree before
+  raising, so later messages route only against turns that were actually saved.
+
 ## [0.4.0] - 2026-11-21
 
 ### Breaking changes

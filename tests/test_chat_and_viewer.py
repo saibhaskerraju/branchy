@@ -142,3 +142,35 @@ def test_viewer_skips_snapshot_when_version_unchanged(tmp_path, fake_llm):
         chat.add_message("Give me a vegan pasta sauce recipe")
         status, headers3, _ = core.handle("GET", "/api/tree", etag)
         assert status == 200 and len(loads) == 2 and headers3["etag"] != etag
+
+
+def test_failed_save_leaves_no_unsaved_turn_in_memory(tmp_path, fake_llm):
+    """If saving fails (here: every save conflicts), the in-memory tree must
+    match the store, so the next message routes against stored turns only."""
+    import pytest
+
+    from branchy import StoreConflict
+
+    fake_llm.replies = CANNED
+    with BranchingChat(model=MODEL, store=tmp_path / "b.sqlite3") as chat:
+        chat.add_message("How do I deploy a Flask app with Docker?")
+        saved = set(chat.tree.messages)
+        saved_version = chat.tree.version
+        saved_last = chat.last_message_id
+
+        real_save = chat.store.save_turn
+
+        def always_conflict(*args, **kwargs):
+            raise StoreConflict("simulated writer got there first")
+
+        chat.store.save_turn = always_conflict
+        with pytest.raises(StoreConflict):
+            chat.add_message("How do I add a healthcheck to the container?")
+
+        assert set(chat.tree.messages) == saved
+        assert chat.tree.version == saved_version == chat.store.version(chat.tree.tree_id)
+        assert chat.last_message_id == saved_last
+
+        chat.store.save_turn = real_save
+        chat.add_message("How do I add a healthcheck to the container?")
+        assert len(chat.tree.messages) == 4

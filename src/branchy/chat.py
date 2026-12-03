@@ -264,23 +264,40 @@ class BranchingChat:
         reply_to: Optional[str] = None,
         new_topic: bool = False,
     ) -> str:
-        expected = self.tree.version
-        message_id = self._apply(user_message, assistant_message, decision)
         if self.store is None:
-            return message_id
+            return self._apply(user_message, assistant_message, decision)
+
+        # _apply changes the in-memory tree before the save. If a save fails,
+        # reload from the store so no unsaved turn stays in memory (its
+        # version number would otherwise hide later writes from _sync).
+        last = (self.last_decision, self.last_message_id)
         try:
-            self._save(message_id, expected)
-        except StoreConflict:
-            # someone else wrote first: reload, re-route, reuse the reply,
-            # retry once
-            snap = self.store.load(self.tree.tree_id)
-            if snap:
-                self.tree = ConversationTree.from_dict(snap)
-            decision = self._route(user_message, reply_to, new_topic)
             expected = self.tree.version
             message_id = self._apply(user_message, assistant_message, decision)
-            self._save(message_id, expected)
+            try:
+                self._save(message_id, expected)
+            except StoreConflict:
+                # someone else wrote first: reload, re-route, reuse the reply,
+                # retry once
+                self._reload()
+                decision = self._route(user_message, reply_to, new_topic)
+                expected = self.tree.version
+                message_id = self._apply(user_message, assistant_message, decision)
+                self._save(message_id, expected)
+        except BaseException:
+            self._reload()
+            self.last_decision, self.last_message_id = last
+            raise
         return message_id
+
+    def _reload(self) -> None:
+        """Replace the in-memory tree with the stored one."""
+        snap = self.store.load(self.tree.tree_id)
+        self.tree = (
+            ConversationTree.from_dict(snap)
+            if snap
+            else ConversationTree(tree_id=self.tree.tree_id)
+        )
 
     def _apply(
         self, user_message: str, assistant_message: str, decision: RoutingDecision
