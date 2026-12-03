@@ -3,6 +3,13 @@
 * **Author:** Bhasker Raju
 * **Date:** 2026-12-03
 
+> **Superseded in part.** The design document written from this brief (ADR
+> 0005) records later author decisions that override this brief: native async
+> on a shared core with `aiosqlite` (not a thin thread layer), a README Async
+> section for `AsyncBranchingChat` (not `asyncio.to_thread`), short
+> per-conversation locks, `last_decision`/`last_message_id` kept, and one chat
+> object serving many conversations with `thread_id` passed per call.
+
 ## Overview
 
 branchy (`branchy-chat`, version 0.4.0) stores a chat as a tree and, before
@@ -174,8 +181,11 @@ user-supplied completion function needs new fixtures.
 **8. Name collision: "thread" (comprehension).** branchy's routing output calls
 a topic a `thread` (`thread_id`), while LangGraph and OpenAI use "thread" for the
 whole conversation, which branchy calls `tree_id`. The README needs a mapping
-table (SDK conversation or thread id → `tree_id`). Consider adding `topic_id` as
-the preferred name, with `thread_id` kept as an alias.
+table (SDK conversation or thread id → `tree_id`). **Author decision (made
+during drafting):** branchy adopts the SDK meaning. `thread_id` is the whole
+conversation (today's `tree_id`), and `topic_id`/`topics` name a topic inside
+it (today's `RoutingDecision.thread_id`/`threads`), with deprecated aliases for
+one release and no database migration.
 
 **9. Logging is almost absent (readiness, codebase).** There are two
 `logger.info` calls. Add named log events for route, completion-function call
@@ -375,7 +385,6 @@ store holds only prompts, final answers and routing decisions.
   runner-up cushion.
 - Whether to build the append-only turn-log store before Postgres, so the
   Postgres store is a small port of it.
-- Whether to rename `thread_id` to `topic_id` in routing output.
 
 **Proposed staging**
 
