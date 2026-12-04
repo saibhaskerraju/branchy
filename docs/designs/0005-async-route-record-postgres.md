@@ -1245,7 +1245,10 @@ This one step replaces the sync code and deletes it. It ends with
     - one object and one event loop per app;
     - the id format;
     - retries with `message_id`;
-    - a LangGraph `wrap_model_call` sketch and an OpenAI SDK sketch;
+    - a LangGraph sketch and an OpenAI SDK sketch. (Step 8 settled the
+      LangGraph sketch as `route()` before `agent.ainvoke` and `record()`
+      after it, not `wrap_model_call`: that hook runs on every model call
+      of a tool loop, and branchy routes once per user message.)
     - a FastAPI lifespan example;
     - the accuracy limit, repeating the existing README figure: on TopiOCQA's
       interleaved conversations, 48% of topic returns were placed correctly

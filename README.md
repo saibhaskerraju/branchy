@@ -18,8 +18,10 @@ topic) and sends the LLM only that branch's history.
   sent to the LLM are stored with each message.
 - **Any LLM supported by [LiteLLM](https://docs.litellm.ai/)** (OpenAI,
   Anthropic, Ollama, vLLM, a LiteLLM proxy, and more).
-- **Live HTML viewer** of every conversation, and **SQLite storage** that is
-  safe to share between processes.
+- **Works with any agent SDK.** `route()` gives you the routed history before
+  your own model runs; `record()` stores the answer. branchy imports no SDK.
+- **Async**, with a live HTML viewer of every conversation, and **SQLite
+  storage** that is safe to share between processes.
 
 ## Installation
 
@@ -28,26 +30,36 @@ pip install branchy-chat
 ```
 
 The package is installed as `branchy-chat` and imported as `branchy`. It needs
-Python 3.12 or later. Dependencies: `pydantic`, `litellm`, `tokenizers`. The
+Python 3.12 or later. Dependencies: `pydantic`, `litellm`, `tokenizers`,
+`aiosqlite`. The
 router's embedding model and data are bundled (about 9 MB), so routing needs
 no downloads and no network access.
 
 ## Quick start
 
 ```python
+import asyncio
+
 from branchy import BranchingChat
 
-with BranchingChat(model="gpt-4o-mini", api_key="<your key>") as chat:
-    chat.add_message("How do I build an index in Postgres?")
-    print(chat.last_reply)    # the LLM's answer
-    print(chat.describe())    # ★ new topic
 
-    chat.add_message("What if I need it to not lock the table?")
-    print(chat.describe())    # ↳ continue under A1
+async def main():
+    async with BranchingChat(model="gpt-4o-mini", api_key="<your key>") as chat:
+        turn = await chat.add_message("How do I build an index in Postgres?")
+        print(turn.answer)                  # the LLM's answer
+        print(await chat.describe(turn))    # ★ new topic
+
+        turn = await chat.add_message("What if I need it to not lock the table?")
+        print(await chat.describe(turn))    # ↳ continue under A1
+
+
+asyncio.run(main())
 ```
 
-`chat.show_tree()` prints the whole tree as text, and `chat.explain()` shows why
-the last message was placed where it was.
+Every method is a coroutine. `await chat.show_tree()` prints the whole tree as
+text, and `await chat.explain(turn)` shows why a message was placed where it
+was. To call your own model instead, see
+[Using branchy with your own agent SDK](#using-branchy-with-your-own-agent-sdk).
 
 `model` is required: it writes the replies and checks uncertain placements. Pass
 any model string LiteLLM accepts, with a provider prefix where needed
@@ -94,7 +106,8 @@ What this shows:
 
 | Term | Meaning |
 |---|---|
-| **Topic** | A first message and everything below it: one top-level entry in the tree. Routing output calls it a *thread* (`thread_id`, `threads`). |
+| **Thread** | One whole conversation, named by `thread_id`. One `BranchingChat` serves many threads. |
+| **Topic** | A first message and everything below it: one top-level entry in a thread's tree. Routing output names it `topic_id`, and lists scores in `topics`. |
 | **Branch** | The path from a topic's first message down to one reply. A branch is exactly the history the LLM receives. |
 | **Fork** | Two follow-ups under the same answer. Each follow-up starts its own branch. |
 | **FIRM / TENTATIVE** | How sure the router is about a placement. TENTATIVE placements are checked by the LLM. |
@@ -132,26 +145,127 @@ two conversations spliced together. See [`eval/README.md`](eval/README.md).
 ### Placing a message yourself
 
 ```python
-chat.add_message("And which port?", reply_to=chat.message_id("A1"))  # under reply A1
-chat.add_message("A completely new question", new_topic=True)       # a new topic
+await chat.add_message("And which port?", reply_to=await chat.message_id("A1"))
+await chat.add_message("A completely new question", new_topic=True)
 ```
+
+`route()` takes the same two arguments.
 
 Both skip routing and are recorded as `decided_by="explicit"`.
 
 ### Inspecting a placement
 
 ```python
-print(chat.explain())    # the last placement: cues, every check, every score
-decision = chat.last_decision
-decision.action          # "NEW" | "CONTINUE" | "SWITCH" | "FORK"
-decision.confidence      # "FIRM" | "TENTATIVE"
-
-path = chat.tree.get_path_to_root(chat.last_message_id)   # the branch, top to bottom
-history = [{"role": n.node_type, "content": n.content} for n in path]
+turn = await chat.add_message("And which port?")
+print(await chat.explain(turn))   # cues, every check, every score
+turn.decision.action              # "NEW" | "CONTINUE" | "SWITCH" | "FORK"
+turn.decision.confidence          # "FIRM" | "TENTATIVE"
+turn.history                      # the branch the LLM received, oldest first
 ```
 
 The full algorithm and its thresholds are specified in
 [ADR 0002](decisions/0002-routing-algorithm.md).
+
+## Using branchy with your own agent SDK
+
+`add_message()` routes, asks branchy's model for the reply, and saves both.
+When your own agent writes the answer (LangGraph, the OpenAI Agents SDK, plain
+HTTP calls), split it in two:
+
+```python
+turn = await chat.route(prompt, thread_id=conversation_id, message_id=request_id)
+answer = await my_agent(turn.messages)   # any model, any SDK
+turn = await chat.record(turn, answer)
+```
+
+- `route()` places the message and returns a `Turn`. It writes nothing.
+- `record()` saves the turn with its full routing record, and returns the
+  `Turn` as stored.
+
+| `Turn` field | Meaning |
+|---|---|
+| `thread_id` | the conversation |
+| `message_id` | the user message id: yours, or a generated uuid4 |
+| `prompt` | the user message |
+| `decision` | the placement (`RoutingDecision`), after the LLM check if it ran |
+| `history` | the routed branch as `[{"role", "content"}]`, oldest first, without the prompt |
+| `messages` | `history` plus the prompt: pass this to your model |
+| `base_version` | the thread's version when it was routed |
+| `replayed` | `True` when `route()` found the turn already stored |
+| `answer` | `None` until recorded |
+
+`history` and `messages` hold no system message and no tool calls: add your
+own system prompt, and keep tool traffic inside your agent. A `Turn` can be
+serialised (`turn.model_dump()`), and recorded by another process. It is
+trusted server-side state: do not send it through clients.
+
+**Rules for an application:**
+
+- **One `BranchingChat` per application,** created inside the event loop that
+  uses it (one `asyncio.run(main())`, or your server's lifespan). A call from
+  another event loop raises `RuntimeError`. Pass `thread_id` per call.
+- **Ids** (`thread_id`, `message_id`) must match `^[A-Za-z0-9._:-]{1,128}$`.
+  SDK ids such as uuids or `run-123:step-4` fit. A message id is unique within
+  its thread.
+- **Retries are safe with a `message_id`.** Once a turn is recorded, `route()`
+  and `record()` with the same id (and the same prompt) return the stored turn
+  and write nothing. The first recorded answer wins.
+- **Turns that overlap are recorded, not ordered.** If another turn was saved
+  on the same thread between your `route()` and `record()`, branchy keeps the
+  placement your model's history came from, recomputes only the action (for
+  example `CONTINUE` becomes `FORK`), and marks the decision `stale`. It never
+  routes again.
+
+### LangGraph
+
+Route once per user message, around the whole agent run, so tool calls inside
+the run do not trigger routing:
+
+```python
+turn = await chat.route(user_text, thread_id=thread_id, message_id=run_id)
+result = await agent.ainvoke({"messages": turn.messages})
+await chat.record(turn, result["messages"][-1].content)
+```
+
+### OpenAI SDK
+
+[`examples/openai_sdk.py`](https://github.com/saibhaskerraju/branchy/blob/master/examples/openai_sdk.py)
+is a 30-line chat loop: `route()`, a call through `AsyncOpenAI`, then
+`record()`.
+
+### FastAPI
+
+```python
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI
+from branchy import BranchingChat
+
+chat: BranchingChat
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    global chat
+    async with BranchingChat(model="gpt-4o-mini", api_key="<your key>") as chat:
+        app.mount("/branchy", chat.viewer_app())   # optional viewer
+        yield
+
+
+app = FastAPI(lifespan=lifespan)
+
+
+@app.post("/chat/{thread_id}")
+async def post_message(thread_id: str, text: str, request_id: str):
+    turn = await chat.route(text, thread_id=thread_id, message_id=request_id)
+    answer = await my_agent(turn.messages)
+    return (await chat.record(turn, answer)).answer
+```
+
+**Accuracy limit.** Routing is the same as with `add_message()`, including its
+weak spot: on TopiOCQA's interleaved conversations, 48% of returns to an
+earlier topic were placed correctly (see [Limitations](#limitations)). When
+your app knows better, pass `reply_to=` or `new_topic=` to `route()`.
 
 ## Tree viewer
 
@@ -166,44 +280,44 @@ The viewer is a development and debugging tool. **It has no authentication.**
 
 ### Inside a web app (recommended)
 
-```python
-from fastapi import FastAPI
-from branchy import BranchingChat
-
-chat = BranchingChat(model="gpt-4o-mini", api_key="<your key>")
-app = FastAPI()
-app.mount("/branchy", chat.viewer_app())   # open http://<your app>/branchy/
-```
-
-For WSGI frameworks (Flask, Django) use `chat.viewer_app(kind="wsgi")`. The
-viewer then shares your app's port, middleware and authentication; mount it
-behind whatever protects the rest of your app.
+`chat.viewer_app()` is an ASGI app; mount it as in the
+[FastAPI example](#fastapi), then open `http://<your app>/branchy/`. The viewer
+then shares your app's port, middleware and authentication; mount it behind
+whatever protects the rest of your app. `chat.viewer_app(threads=["t1", "t2"])`
+shows only those threads.
 
 ### Standalone (scripts, notebooks, console apps)
 
 ```python
-chat = BranchingChat(model="gpt-4o-mini", api_key="<your key>", viewer=True)
-print(chat.viewer_url)   # http://127.0.0.1:8787
-chat.close()             # stops the viewer and closes the store
+async with BranchingChat(model="gpt-4o-mini", api_key="<your key>", viewer=True) as chat:
+    await chat.add_message("hello")   # the viewer starts at the first call
+    print(chat.viewer_url)            # http://127.0.0.1:8787
+# leaving the block stops the viewer and closes the store
 ```
+
+The viewer runs as a task on your event loop, so it serves pages while your
+program awaits, and stops when the loop ends. `await chat.start_viewer()`
+starts it directly.
 
 | Option | Default | Notes |
 |---|---|---|
 | `viewer_port` | `8787` | `0` lets the OS choose. A busy port falls back to a free one, with a warning. |
 | `viewer_host` | `127.0.0.1` | Inside a container, use `0.0.0.0` and publish the port, or mount the viewer in your app. |
 | `viewer_refresh_seconds` | `2` | How often the page checks for changes. |
-| `viewer_policy` | `"auto"` | `"auto"` does not start the standalone viewer inside a web-server process; `"allow"` always starts it; `"deny"` never does. |
+| `viewer_policy` | `"auto"` | `"auto"` does not start the standalone viewer when a web server module (uvicorn, hypercorn, gunicorn, daphne, granian) is loaded; `"allow"` always starts it; `"deny"` never does. A direct `await chat.start_viewer()` always starts it. |
+| `viewer_threads` | `None` | Show only these thread ids. |
 
 Setting the environment variable `BRANCHY_VIEWER_DISABLE=1` turns the viewer
-off everywhere.
+off everywhere. The page escapes every id and text it shows.
 
 ### Static export and external viewing
 
 ```python
-chat.export_viewer_html("tree.html")   # one self-contained HTML file
+await chat.export_viewer_html("tree.html")   # one thread, as one self-contained HTML file
 ```
 
-To view a database from outside the app (for example, a Docker volume):
+To view a database from outside the app (for example, a Docker volume), read
+only:
 
 ```bash
 python -m branchy.viewer --db /path/to/branchy.sqlite3 --port 8787
@@ -212,23 +326,27 @@ python -m branchy.viewer --db /path/to/branchy.sqlite3 --port 8787
 ## Storage
 
 By default every message is saved to `.branchy/branchy.sqlite3` (SQLite in WAL
-mode), and reopening a `BranchingChat` reloads the tree.
+mode, through `aiosqlite`).
 
 ```python
-chat = BranchingChat(model="...", store="path/to/chat.sqlite3", tree_id="support")
-chat = BranchingChat(model="...", store=None)   # in memory only
+BranchingChat(model="...", store="path/to/chat.sqlite3", thread_id="support")
+BranchingChat(model="...", store=None)            # in memory only (MemoryStore)
+BranchingChat(model="...", store=SQLiteStore(p))  # a store you open and close yourself
 ```
 
-Several processes can share one database file:
+`thread_id=` in the constructor is only the default for calls that pass none.
 
-- Before routing, `add_message` reloads the tree if another process has written
-  to it.
-- Each message is saved in one transaction that checks the expected version.
-- If another process wrote first, branchy reloads, re-routes and retries once;
-  a second conflict raises `StoreConflict`.
+branchy keeps no conversation in memory: every call loads the thread from the
+store, so several processes can share one database file.
 
-The router keeps no state of its own; it rebuilds everything from the stored
-messages.
+- Each turn is saved in one transaction that checks the thread's version.
+- If another turn was saved first, `record()` reloads and re-applies the same
+  placement (see above), up to 5 attempts, then raises `StoreConflict`.
+  Calling `record()` again with the same `Turn` is safe.
+- The router's only memory is a bounded cache of per-message data
+  (`memo_size=10_000` messages). Losing it never changes a result.
+
+Database files from 0.4.0 open unchanged.
 
 ## Limitations
 
@@ -259,28 +377,29 @@ messages.
 
 ## API reference
 
-- `BranchingChat(*, model, api_key=None, api_base=None, router_config=None, system_prompt=None, store="default", tree_id="default", viewer=False, viewer_policy="auto", viewer_host="127.0.0.1", viewer_port=8787, viewer_refresh_seconds=2)`: usable as a context manager.
-  - `model` is required: any [litellm](https://docs.litellm.ai/docs/providers) model string. It writes the replies and reviews TENTATIVE placements.
-  - `store`: `"default"` (`.branchy/branchy.sqlite3`), a file path, any `TreeStore`, or `None` (memory only).
-  - `add_message(user_message, assistant_message=None, *, reply_to=None, new_topic=False) -> str`: places the message, writes the reply (or stores the one you pass), saves both, and returns the user message id.
-  - `last_decision`, `last_message_id`, `last_reply`: results of the last `add_message`.
-  - `show_tree()`, `show_subtree(message_id)`: the tree as text, with `U<n>`/`A<n>` labels.
-  - `describe(decision=None)`: one line, such as `⑂ fork under A1 (sister of U2)`. `explain(decision=None)`: the full decision.
-  - `message_id("A3")`: the id behind a label.
-  - `viewer_app(kind="asgi")`, `start_viewer()`, `stop_viewer()`, `viewer_url`, `export_viewer_html(path)`, `close()`.
-  - `tree`: the `ConversationTree`.
-- `ConversationTree`: `messages` (a dict of id → `MessageNode`), `get_path_to_root(message_id)` (root first), `get_root_messages()`, `to_dict()`, `from_dict(data)`, `snapshot()`.
+- `BranchingChat(*, model, api_key=None, api_base=None, router_config=None, system_prompt=None, store="default", thread_id="default", memo_size=10_000, viewer=False, viewer_policy="auto", viewer_threads=None, viewer_host="127.0.0.1", viewer_port=8787, viewer_refresh_seconds=2)`: use it as `async with`, or call `await chat.aclose()`.
+  - `model` is required: any [litellm](https://docs.litellm.ai/docs/providers) model string. It writes the replies in `add_message()` and checks TENTATIVE placements.
+  - `store`: `"default"` (`.branchy/branchy.sqlite3`), a file path, any async `TreeStore`, or `None` (memory only). `aclose()` closes only a store that branchy opened.
+  - `await route(prompt, *, thread_id=None, message_id=None, reply_to=None, new_topic=False) -> Turn`: places the message; writes nothing.
+  - `await record(turn, final_answer) -> Turn`: saves the turn; returns it as stored.
+  - `await add_message(prompt, assistant_message=None, *, thread_id=None, message_id=None, reply_to=None, new_topic=False) -> Turn`: `route()`, the reply (yours, or the model's), then `record()`. The reply is `turn.answer`.
+  - `await show_tree(thread_id=None)`, `await show_subtree(message_id, thread_id=None)`: the thread as text, with `U<n>`/`A<n>` labels.
+  - `await describe(turn)`: one line, such as `⑂ fork under A1 (sister of U2)`. `await explain(turn)`: the full decision.
+  - `await message_id("A3", thread_id=None)`: the id behind a label.
+  - `viewer_app(threads=None)` (ASGI), `await start_viewer()`, `await stop_viewer()`, `viewer_url`, `await export_viewer_html(path, thread_id=None)`.
+- `Turn`: see [the table above](#using-branchy-with-your-own-agent-sdk).
+- `RoutingDecision`: `action`, `target_message_id`, `confidence`, `decided_by` (`"rules"`, `"explicit"` or `"llm"`), `uncertainty` (`"band"`, `"reference"` or `"margin"` when TENTATIVE), `llm`, `reason`, `cues`, `gates`, `topic_id`, `topics`, `candidates`, and, once recorded, `base_version`, `saved_version`, `stale` and `reclassified_from`. Records stored by 0.4.0 (`thread_id`, `threads`) still load.
+- `ConversationTree`: `messages` (a dict of id → `MessageNode`), `get_path_to_root(message_id)` (root first), `get_root_messages()`, `to_dict()`, `from_dict(data)`. Build one from a stored thread with `ConversationTree.from_dict(await store.load(thread_id))`.
 - `MessageNode` (`from branchy.models import MessageNode`): `message_id`, `content`, `node_type` (`"user"` or `"assistant"`), `parent_message_id`, `child_message_ids`, `created_seq`, `created_at`, `tentative`, `routing` (the placement, as a dict, on user messages).
-- `RoutingDecision`: `action`, `target_message_id`, `confidence`, `decided_by` (`"rules"`, `"explicit"` or `"llm"`), `uncertainty` (`"band"`, `"reference"` or `"margin"` when TENTATIVE), `llm`, `reason`, `cues`, `gates`, `threads`, `candidates`.
-- `ThreadRouter(config=RouterConfig())`: `.route(tree, message, *, reply_to=None, new_topic=False) -> RoutingDecision`. Rules only; never calls an LLM.
+- `ThreadRouter(config=RouterConfig(), memo_size=10_000)`: `.route(tree, message, *, reply_to=None, new_topic=False) -> RoutingDecision`. Rules only; synchronous; never calls an LLM.
 - `RouterConfig`: every routing threshold (see [ADR 0002](decisions/0002-routing-algorithm.md)).
-- `SQLiteStore(path=".branchy/branchy.sqlite3")`, the `TreeStore` protocol, `StoreConflict`.
-- Viewer, over any snapshot provider (a callable returning a tree snapshot):
-  - `asgi_app(snapshot_provider, refresh_seconds=2, version_provider=None)`, `wsgi_app(...)` with the same arguments.
-  - `TreeViewer(snapshot_provider, host="127.0.0.1", port=8787, refresh_seconds=2, version_provider=None)`.
+- Stores (`branchy.stores`, also exported from `branchy`): the async `TreeStore` protocol (`load`, `version`, `save_turn`, `list_threads`, `snapshot_all`, `global_version`, `aclose`), `SQLiteStore(path=".branchy/branchy.sqlite3")`, `MemoryStore()`, `StoreConflict`.
+- Viewer, over async providers:
+  - `asgi_app(snapshot_provider, refresh_seconds=2, version_provider=None, thread_provider=None)`.
+  - `TreeViewer(snapshot_provider, host="127.0.0.1", port=8787, refresh_seconds=2, version_provider=None, thread_provider=None)`: `await start()`, `await serve_forever()`, `await stop()`, `url`.
   - `render_static_html(snapshot)`: one self-contained HTML file.
-  - `version_provider` is optional: a callable returning the tree's version number. With it, a poll of an unchanged tree returns early without loading the snapshot.
-- `branchy.router` also exports `RoutingJudge` (the LLM review of TENTATIVE placements, [ADR 0004](decisions/0004-llm-review-of-tentative-decisions.md)) and `LLMReview` (its result, stored in `RoutingDecision.llm`).
+  - `version_provider` returns the summed thread versions, so a poll of unchanged threads returns early; `thread_provider(thread_id)` loads one thread for the node detail route.
+- `branchy.router` also exports `RoutingJudge` (the LLM check of TENTATIVE placements, [ADR 0004](decisions/0004-llm-review-of-tentative-decisions.md): `prepare()`, then your model call, then `conclude()`) and `LLMReview` (its result, stored in `RoutingDecision.llm`).
 
 ## Design decisions
 
@@ -293,6 +412,7 @@ The reasoning behind the design is recorded as architecture decision records
 | [0002](decisions/0002-routing-algorithm.md) | The routing algorithm, its thresholds and the evidence for them |
 | [0003](decisions/0003-static-embeddings-and-background-corpus.md) | The built-in embedding model and its background data |
 | [0004](decisions/0004-llm-review-of-tentative-decisions.md) | LLM review of TENTATIVE placements |
+| [0005](decisions/0005-async-route-record-postgres.md) | The async `route()`/`record()` API and stores ([full design](docs/designs/0005-async-route-record-postgres.md)) |
 
 ## Development
 
@@ -301,6 +421,7 @@ git clone https://github.com/saibhaskerraju/branchy.git
 cd branchy
 uv sync                              # installs the package and pytest
 uv run pytest                        # tests (offline: the LLM is replaced by a fake)
+python eval/summary.py --check-baseline eval/baseline.json   # routing must match the recorded counts (CI runs this)
 python eval/run.py --verbose         # routing accuracy on labelled conversations
 python eval/run.py --llm             # the same, with the LLM check (needs LLM_MODEL, LLM_API_KEY)
 python tools/build_topiocqa_eval.py  # download and convert the TopiOCQA test sets (not run by default)
@@ -314,8 +435,10 @@ classifier, typo tolerance, untested scenarios) are in [`docs/ideas/`](docs/idea
 
 [`examples/terminal.py`](https://github.com/saibhaskerraju/branchy/blob/master/examples/terminal.py)
 is an interactive chat for trying branchy. It reads `LLM_MODEL`, `LLM_API_KEY`
-and `LLM_API_BASE` from the environment, prints each branch as JSON, and starts
-the viewer. Commands: `/tree`, `/why`, `/quit`.
+and `LLM_API_BASE` from the environment, prints each answer and its history as
+JSON, and starts the viewer. Commands: `/tree`, `/why`, `/quit`.
+[`examples/openai_sdk.py`](https://github.com/saibhaskerraju/branchy/blob/master/examples/openai_sdk.py)
+does the same with your own model call.
 
 The repository includes a dev container. If you use Claude Code, it also
 installs `arxiv-mcp-server`, which `.mcp.json` registers as an MCP server.
