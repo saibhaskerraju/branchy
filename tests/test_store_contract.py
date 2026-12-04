@@ -11,6 +11,8 @@ import pytest
 
 from branchy.stores import MemoryStore, SQLiteStore, StoreConflict, TreeStore
 
+from conftest import PG_DSN, STORE_KINDS, open_test_store  # noqa: E402
+
 pytestmark = pytest.mark.anyio
 
 
@@ -37,11 +39,11 @@ async def save(store, thread, n, expected, parent=None):
                           expected_version=expected)
 
 
-@pytest.fixture(params=["sqlite", "memory"])
+@pytest.fixture(params=STORE_KINDS)
 async def store(request, tmp_path):
-    s = SQLiteStore(tmp_path / "s.db") if request.param == "sqlite" else MemoryStore()
+    s, cleanup = await open_test_store(request.param, tmp_path)
     yield s
-    await s.aclose()
+    await cleanup()
 
 
 # ------------------------------------------------------------ every store
@@ -113,7 +115,7 @@ async def test_aclose_then_reuse(store):
     await save(store, "t", 1, 0)
     await store.aclose()
     await store.aclose()  # twice is fine
-    if isinstance(store, SQLiteStore):  # reopens lazily
+    if not isinstance(store, MemoryStore):  # reopens lazily
         assert await store.version("t") == 1
 
 
@@ -255,3 +257,116 @@ async def test_missing_file_is_not_created_by_reads(tmp_path):
     assert await store.load("t") is None and await store.list_threads() == []
     assert not path.exists()
     await store.aclose()
+
+
+# ------------------------------------------------------------ Postgres only
+
+needs_pg = pytest.mark.skipif(not PG_DSN, reason="set BRANCHY_TEST_POSTGRES_DSN")
+
+
+@needs_pg
+async def test_postgres_instances_start_together_on_an_empty_schema():
+    from branchy.stores import PostgresStore
+    from conftest import drop_pg_schema, fresh_pg_schema
+
+    schema = fresh_pg_schema()
+    stores = [PostgresStore(PG_DSN, schema=schema, max_size=2) for _ in range(4)]
+    try:
+        await asyncio.gather(*(s.list_threads() for s in stores))  # DDL in each
+        await asyncio.gather(*(save(s, f"t{i}", 1, 0) for i, s in enumerate(stores)))
+        assert await stores[0].list_threads() == ["t0", "t1", "t2", "t3"]
+    finally:
+        for s in stores:
+            await s.aclose()
+        await drop_pg_schema(schema)
+
+
+@needs_pg
+async def test_postgres_concurrent_saves_on_one_thread_conflict():
+    """Two instances save on one thread from the same version: exactly one
+    wins (the row lock serialises them)."""
+    from branchy.stores import PostgresStore
+    from conftest import drop_pg_schema, fresh_pg_schema
+
+    schema = fresh_pg_schema()
+    a, b = (PostgresStore(PG_DSN, schema=schema) for _ in range(2))
+    try:
+        await save(a, "t", 1, 0)
+        results = await asyncio.gather(save(a, "t", 2, 1, parent="a1"),
+                                       save(b, "t", 2, 1, parent="a1"),
+                                       return_exceptions=True)
+        assert sorted(type(r).__name__ for r in results) == ["NoneType", "StoreConflict"]
+        assert await b.version("t") == 2
+    finally:
+        await a.aclose()
+        await b.aclose()
+        await drop_pg_schema(schema)
+
+
+@needs_pg
+async def test_postgres_newer_schema_version_is_refused():
+    import psycopg
+
+    from branchy.stores import PostgresStore
+    from conftest import drop_pg_schema, fresh_pg_schema
+
+    schema = fresh_pg_schema()
+    store = PostgresStore(PG_DSN, schema=schema)
+    try:
+        await store.list_threads()
+        async with await psycopg.AsyncConnection.connect(PG_DSN, autocommit=True) as c:
+            await c.execute(f'UPDATE "{schema}".meta SET schema_version = 2')
+        await store.aclose()
+        with pytest.raises(RuntimeError, match="schema version 2"):
+            await store.list_threads()
+    finally:
+        await store.aclose()
+        await drop_pg_schema(schema)
+
+
+@needs_pg
+async def test_postgres_without_create_schema_needs_the_tables():
+    from branchy.stores import PostgresStore
+    from conftest import drop_pg_schema, fresh_pg_schema
+
+    schema = fresh_pg_schema()
+    store = PostgresStore(PG_DSN, schema=schema, create_schema=False)
+    try:
+        with pytest.raises(RuntimeError, match="--create-schema"):
+            await store.load("t")
+        await store.create_schema()  # what the CLI runs
+        await store.aclose()
+        assert await store.load("t") is None
+    finally:
+        await store.aclose()
+        await drop_pg_schema(schema)
+
+
+@needs_pg
+async def test_postgres_pool_passed_in_is_not_closed():
+    from psycopg_pool import AsyncConnectionPool
+
+    from branchy.stores import PostgresStore
+    from conftest import drop_pg_schema, fresh_pg_schema
+
+    schema = fresh_pg_schema()
+    pool = AsyncConnectionPool(PG_DSN, min_size=1, max_size=2, open=False)
+    await pool.open()
+    store = PostgresStore(pool=pool, schema=schema)
+    try:
+        await save(store, "t", 1, 0)
+        await store.aclose()
+        assert not pool.closed
+    finally:
+        await pool.close()
+        await drop_pg_schema(schema)
+
+
+def test_postgres_store_needs_exactly_one_source():
+    pytest.importorskip("psycopg")
+    from branchy.stores import PostgresStore
+
+    with pytest.raises(ValueError):
+        PostgresStore()
+    with pytest.raises(ValueError):
+        PostgresStore("postgresql://x", pool=object())

@@ -72,9 +72,26 @@ def test_sync_store_is_refused():
         BranchingChat(model=MODEL, store=SyncStore())
 
 
-def test_store_urls_are_refused_in_this_release():
-    with pytest.raises(ValueError, match="store URLs"):
-        BranchingChat(model=MODEL, store="postgresql://localhost/db")
+def test_store_urls_go_through_open_store(tmp_path):
+    from branchy import open_store
+    from branchy.stores import PostgresStore
+
+    chat = BranchingChat(model=MODEL, store=f"sqlite:///{tmp_path}/x.db")
+    assert isinstance(chat.store, SQLiteStore) and chat.store.path == f"{tmp_path}/x.db"
+    pg = BranchingChat(model=MODEL, store="postgresql://u:p@localhost/db")
+    assert isinstance(pg.store, PostgresStore)  # no I/O until the first call
+    assert isinstance(open_store("plain/path.db"), SQLiteStore)
+    with pytest.raises(ValueError, match="unsupported store URL"):
+        BranchingChat(model=MODEL, store="redis://localhost")
+
+
+def test_postgres_viewer_needs_a_thread_filter():
+    with pytest.raises(ValueError, match="thread filter"):
+        BranchingChat(model=MODEL, store="postgres://u:p@localhost/db", viewer=True)
+    chat = BranchingChat(model=MODEL, store="postgres://u:p@localhost/db")
+    with pytest.raises(ValueError, match="thread filter"):
+        chat.viewer_app()
+    chat.viewer_app(threads=["t1"])  # fine with a filter
 
 
 @anyio

@@ -29,7 +29,7 @@ from . import core, display
 from .llm import JUDGE_TIMEOUT_S, LiteLLMClient, describe_error
 from .router import RouterConfig, ThreadRouter
 from .router.judge import RoutingJudge
-from .stores import MemoryStore, SQLiteStore, StoreConflict, TreeStore
+from .stores import MemoryStore, SQLiteStore, StoreConflict, TreeStore, open_store
 from .tree import ConversationTree
 from .turn import Turn, check_id
 
@@ -48,11 +48,8 @@ def _open_store(store) -> tuple[TreeStore, bool]:
         return MemoryStore(), True
     if isinstance(store, (str, os.PathLike)):
         text = os.fspath(store)
-        if "://" in text:
-            raise ValueError(
-                f"store URLs are not supported in this release: {text!r}; "
-                "pass a SQLite file path or a TreeStore"
-            )
+        if "://" in text:  # never mistaken for a file path
+            return open_store(text), True
         return SQLiteStore(DEFAULT_STORE_PATH if text == "default" else text), True
     load = getattr(store, "load", None)
     if load is None or not inspect.iscoroutinefunction(load):
@@ -89,7 +86,8 @@ class BranchingChat:
         add_message(), and it checks routing decisions the rules mark
         TENTATIVE (ADR 0004); FIRM decisions never call it.
 
-        store: an async TreeStore, a SQLite file path, "default"
+        store: an async TreeStore, a SQLite file path, a URL
+        (sqlite:///path, postgresql://...), "default"
         (.branchy/branchy.sqlite3) or None (in memory).
         thread_id: the default for calls that pass none.
         """
@@ -114,6 +112,8 @@ class BranchingChat:
         self._viewer_host = viewer_host
         self._viewer_port = viewer_port
         self._viewer_refresh = viewer_refresh_seconds
+        if viewer and self._viewer_threads is None:
+            self._providers(None)  # ValueError now, not at the first call
 
     # ------------------------------------------------------------ plumbing
 
@@ -327,8 +327,13 @@ class BranchingChat:
 
     def _providers(self, threads: Optional[list[str]]):
         """(snapshot, version, load_thread) async callables, limited to
-        threads when given."""
+        threads when given. A shared database (PostgresStore) requires a
+        filter, so the viewer never loads every conversation every 2 s."""
         store = self.store
+        if threads is None and getattr(store, "requires_thread_filter", False):
+            raise ValueError(
+                f"the viewer on {type(store).__name__} needs a thread filter: "
+                "viewer_app(threads=[...]) or BranchingChat(viewer_threads=[...])")
         if threads is None:
             return store.snapshot_all, store.global_version, store.load
         allowed = set(threads)

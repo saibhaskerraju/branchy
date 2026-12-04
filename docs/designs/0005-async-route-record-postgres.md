@@ -1320,6 +1320,32 @@ This one step replaces the sync code and deletes it. It ends with
     - each message is stored once.
 - **Also in `tests/test_store_contract.py`:** two `PostgresStore` instances
   started together on an empty schema both succeed.
+- **Settled while implementing Step 10:**
+  - **The two-process test:**
+    - It seeds one turn, not two: one assistant tip is enough for a `CONTINUE`
+      that turns into a `FORK`.
+    - The child gets a picklable store spec, `("sqlite", path)` or
+      `("postgres", schema)`, not a URL. A URL cannot name the per-test
+      Postgres schema.
+    - The prompt "How do I add a healthcheck to the container?" routes as a
+      TENTATIVE `CONTINUE`, so the guard rejected it. The child now sends
+      "How many gunicorn workers should the Flask container run?" and the
+      parent sends "Should the Docker base image be alpine instead of slim?".
+      Both are FIRM `CONTINUE`s on A1.
+    - When an assert fails, the child is killed after one second instead of
+      waiting for `record`.
+  - **The viewer on `PostgresStore`:** it has no "every thread" view.
+    `PostgresStore.requires_thread_filter` is `True`, and `_providers(None)`
+    raises `ValueError`. `BranchingChat(viewer=True)` without
+    `viewer_threads` raises it in the constructor, not at the first call.
+  - **More `PostgresStore`-only tests in `tests/test_store_contract.py`:**
+    - concurrent saves on one thread: one wins, one gets `StoreConflict`;
+    - a newer schema version is refused;
+    - `create_schema=False` needs the tables;
+    - a pool passed in is not closed;
+    - exactly one of `conninfo` and `pool` is required.
+  - **Test helpers in `tests/conftest.py`:** `STORE_KINDS`,
+    `open_test_store()`, `fresh_pg_schema()` and `drop_pg_schema()`.
 
 ### Step 11: Viewer CLI (0.6.0)
 

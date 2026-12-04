@@ -13,14 +13,16 @@ MODEL = "openai/fake-model"
 PG = ("How do I build an index in Postgres?", "Use CREATE INDEX on the column.")
 FOLLOW = "And a partial index?"
 
+from conftest import PG_DSN, STORE_KINDS, open_test_store  # noqa: E402
+
 pytestmark = pytest.mark.anyio
 
 
-@pytest.fixture(params=["memory", "sqlite"])
+@pytest.fixture(params=STORE_KINDS)
 async def store(request, tmp_path):
-    s = MemoryStore() if request.param == "memory" else SQLiteStore(tmp_path / "s.db")
+    s, cleanup = await open_test_store(request.param, tmp_path)
     yield s
-    await s.aclose()
+    await cleanup()
 
 
 @pytest.fixture

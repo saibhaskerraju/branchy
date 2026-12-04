@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import os
+import uuid
+
 import pytest
 
 from branchy import ConversationTree, ThreadRouter
@@ -103,3 +106,42 @@ def fake_llm(monkeypatch) -> FakeLLM:
 def anyio_backend():
     """Async tests run on asyncio only (branchy does not support trio)."""
     return "asyncio"
+
+
+# ------------------------------------------------------------ stores
+
+PG_DSN = os.environ.get("BRANCHY_TEST_POSTGRES_DSN")
+# PostgresStore joins every store fixture when a test database is given
+STORE_KINDS = ["memory", "sqlite"] + (["postgres"] if PG_DSN else [])
+
+
+def fresh_pg_schema() -> str:
+    return "t_" + uuid.uuid4().hex[:16]
+
+
+async def drop_pg_schema(schema: str) -> None:
+    import psycopg
+
+    async with await psycopg.AsyncConnection.connect(PG_DSN, autocommit=True) as conn:
+        await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+
+
+async def open_test_store(kind: str, tmp_path):
+    """(store, cleanup coroutine function) for one test."""
+    from branchy.stores import MemoryStore, SQLiteStore
+
+    if kind == "memory":
+        store = MemoryStore()
+    elif kind == "sqlite":
+        store = SQLiteStore(tmp_path / "s.db")
+    else:
+        from branchy.stores import PostgresStore
+
+        store = PostgresStore(PG_DSN, schema=fresh_pg_schema(), max_size=4)
+
+    async def cleanup():
+        await store.aclose()
+        if kind == "postgres":
+            await drop_pg_schema(store.schema)
+
+    return store, cleanup

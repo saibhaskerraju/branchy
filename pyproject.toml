@@ -41,6 +41,9 @@ Repository = "https://github.com/saibhaskerraju/branchy"
 Issues = "https://github.com/saibhaskerraju/branchy/issues"
 Changelog = "https://github.com/saibhaskerraju/branchy/blob/master/CHANGELOG.md"
 
+[project.optional-dependencies]
+postgres = ["psycopg[binary]>=3.2", "psycopg-pool>=3.2"]
+
 [tool.setuptools]
 package-dir = {"" = "src"}
 
@@ -51,7 +54,7 @@ where = ["src"]
 "branchy.router" = ["data/*"]
 
 [dependency-groups]
-dev = ["pytest>=8", "anyio>=4"]
+dev = ["pytest>=8", "anyio>=4", "branchy-chat[postgres]"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

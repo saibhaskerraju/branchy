@@ -49,3 +49,24 @@ def snapshot(thread_id: str, meta: dict, nodes: list[dict],
         "nodes": nodes,
         "stickers": stickers,
     }
+
+
+def open_store(url: str) -> TreeStore:
+    """The store for a URL or path, unopened (no I/O):
+
+    - a plain path, or sqlite:///path, gives SQLiteStore;
+    - postgresql:// or postgres:// gives PostgresStore (branchy-chat[postgres]).
+    """
+    text = str(url)
+    if text.startswith(("postgresql://", "postgres://")):
+        from .postgres import PostgresStore
+
+        return PostgresStore(text)
+    if text.startswith("sqlite:///"):
+        text = text[len("sqlite:///"):]
+    elif "://" in text:
+        raise ValueError(f"unsupported store URL: {text!r} "
+                         "(use a path, sqlite:///path or postgresql://...)")
+    from .sqlite import SQLiteStore
+
+    return SQLiteStore(text)
