@@ -25,8 +25,8 @@ _REASONS = {200: "OK", 304: "Not Modified", 307: "Temporary Redirect",
 
 
 def _disabled() -> bool:
-    """BRANCHY_VIEWER_DISABLE: the only env var the library reads; it can
-    only turn things off."""
+    """BRANCHY_VIEWER_DISABLE: the only env var the library itself reads; it
+    can only turn things off. (The viewer CLI also reads BRANCHY_STORE.)"""
     return os.environ.get("BRANCHY_VIEWER_DISABLE", "").lower() in ("1", "true")
 
 

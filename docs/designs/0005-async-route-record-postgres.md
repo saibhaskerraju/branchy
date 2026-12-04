@@ -1359,6 +1359,23 @@ This one step replaces the sync code and deletes it. It ends with
   22–23, which says there is only one env var.
 - **`tests/test_viewer_cli.py` (Create):** cover the precedence, the usage
   error, and the refusal of Postgres without `--thread`.
+- **Settled while implementing Step 11:**
+  - **Shared thread filter:** the filter moved from `BranchingChat._providers`
+    to `branchy/viewer/providers.py` (`store_providers(store, threads,
+    hint=...)`), so the CLI and the embedded viewer use the same code. Only
+    the hint in the error differs: `pass --thread ID` in the CLI.
+  - **Usage errors:** the CLI turns these into usage errors (exit status 2),
+    all before any connection is opened:
+    - no store given;
+    - an unsupported URL;
+    - a bad `--thread` id;
+    - Postgres without `--thread`;
+    - psycopg not installed.
+  - **Password hiding:** the start-up line prints the store with the
+    password replaced by `***`.
+  - **Creating tables:** the CLI opens Postgres with the default
+    `create_schema=True`, like the app. Pointed at an empty database, it
+    creates the tables and shows nothing.
 
 ### Step 12: Postgres CI and release 0.6.0
 

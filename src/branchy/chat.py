@@ -326,29 +326,12 @@ class BranchingChat:
     # ------------------------------------------------------------ viewer
 
     def _providers(self, threads: Optional[list[str]]):
-        """(snapshot, version, load_thread) async callables, limited to
-        threads when given. A shared database (PostgresStore) requires a
-        filter, so the viewer never loads every conversation every 2 s."""
-        store = self.store
-        if threads is None and getattr(store, "requires_thread_filter", False):
-            raise ValueError(
-                f"the viewer on {type(store).__name__} needs a thread filter: "
-                "viewer_app(threads=[...]) or BranchingChat(viewer_threads=[...])")
-        if threads is None:
-            return store.snapshot_all, store.global_version, store.load
-        allowed = set(threads)
+        """(snapshot, version, load_thread) for the viewer (§12)."""
+        from .viewer.providers import store_providers
 
-        async def snapshot() -> dict:
-            snaps = [await store.load(t) for t in threads]
-            return {"schema": 1, "trees": [s for s in snaps if s is not None]}
-
-        async def version() -> int:
-            return sum([await store.version(t) for t in threads])
-
-        async def load_thread(thread_id: str) -> Optional[dict]:
-            return await store.load(thread_id) if thread_id in allowed else None
-
-        return snapshot, version, load_thread
+        return store_providers(
+            self.store, threads,
+            hint="viewer_app(threads=[...]) or BranchingChat(viewer_threads=[...])")
 
     def viewer_app(self, threads: Optional[Iterable[str]] = None):
         """An ASGI app of the viewer, to mount in your web app, e.g.
