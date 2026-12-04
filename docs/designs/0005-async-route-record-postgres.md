@@ -374,9 +374,11 @@ that `_node_features` computes today in `router.py:199-220`.
   - `_features` becomes a bounded LRU of `memo_size` entries (default 10,000
     messages), guarded by a `threading.Lock` because executor threads share
     it;
-  - `_bg_cache` gets the same bound;
+  - the unused `_bg_cache` is removed;
   - sticker refresh reads message terms from a bounded term memo with the
     same key, instead of the per-tree `_terms_cache` (`tree.py:20`).
+- Both memos are keyed by `(thread_id, message_id)`, because caller message
+  ids are unique only within a thread (§1).
 - Message content never changes, so an evicted entry is recomputed and gives
   the same result.
 
@@ -950,16 +952,18 @@ section (§).
 
 - **`src/branchy/router/router.py` (Modify):**
   - `ThreadRouter(config, data, memo_size=10_000)`.
-  - `_features` and `_bg_cache` become `collections.OrderedDict` LRUs of
-    `memo_size` entries, guarded by one `threading.Lock` (§5).
-  - Add `terms_of(message_id, text) -> list[str]`, which has the same bound
-    and lock.
+  - `_features` becomes a `collections.OrderedDict` LRU of `memo_size`
+    entries, guarded by a `threading.Lock` (§5). The unused `_bg_cache` is
+    removed.
+  - Add `terms_of(thread_id, message_id, text) -> list[str]`, which has the
+    same bound. Both memos are keyed by `(thread_id, message_id)`.
 - **`src/branchy/tree.py` (Modify):** `refresh_stickers(terms_of=None)` uses
   the given function when it is passed, and the per-tree `_terms_cache`
   otherwise. The sync chat keeps working.
 - **`tests/test_router.py` (Modify):** after routing more messages than
   `memo_size`, the memo holds `memo_size` entries and the decisions are
-  unchanged.
+  unchanged; the same message id in two threads does not share features;
+  `refresh_stickers(terms_of=router.terms_of)` gives the default stickers.
 
 ### Step 4: Judge split and async LLM client, added alongside the old code
 

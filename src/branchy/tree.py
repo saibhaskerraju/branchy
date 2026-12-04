@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from typing import Optional
+from typing import Callable, Optional
 import threading
 import uuid
 
@@ -114,16 +114,28 @@ class ConversationTree:
             cached = self._terms_cache[node.message_id] = terms(node.content)
         return cached
 
-    def refresh_stickers(self) -> None:
+    def refresh_stickers(
+        self, terms_of: Optional[Callable[[str, str, str], list[str]]] = None
+    ) -> None:
         """Refresh every tower's sticker text. Same result as build_sticker for
         each root, but every topic's words are read once, not once per other
-        topic."""
+        topic.
+
+        terms_of(thread_id, message_id, text) returns a message's stemmed terms (for
+        example ThreadRouter.terms_of, whose memo outlives this tree). Without
+        it, the tree's own per-tree cache is used."""
         from .router.sticker import sticker_text
+
+        if terms_of is None:
+            get_terms = self._terms
+        else:
+            def get_terms(n: MessageNode) -> list[str]:
+                return terms_of(self.tree_id, n.message_id, n.content)
 
         with self._lock:
             by_root = self._nodes_by_root()
             tokens = {
-                r: [t for n in nodes for t in self._terms(n)]
+                r: [t for n in nodes for t in get_terms(n)]
                 for r, nodes in by_root.items()
             }
             roots = self.get_root_messages()
