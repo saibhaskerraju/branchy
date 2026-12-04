@@ -16,29 +16,24 @@ Nothing from 0.5.0 changes or is removed.
 
 ### Added
 
-- `PostgresStore` in `branchy.stores`, with the new extra
-  `pip install "branchy-chat[postgres]"` (psycopg 3 and psycopg-pool).
-  - Pass a connection string or your own `AsyncConnectionPool`; branchy closes
-    only a pool it opened.
-  - Its tables live in one schema (`branchy` by default) and are created on
-    first use, safely when several instances start together. A database
-    written by a newer branchy is refused.
-  - `create_schema=False` with
-    `python -m branchy.stores.postgres --create-schema URL` for an app role
-    that may not create tables.
+- `BranchingChat(postgres_url="postgresql://...")` stores conversations in
+  PostgreSQL, with the new extra `pip install "branchy-chat[postgres]"`
+  (psycopg 3 and psycopg-pool). Without `postgres_url`, nothing changes:
+  SQLite stays the default.
+  - branchy creates its schema (`branchy`) and tables itself on first use,
+    safely when several instances start together; nobody creates them by
+    hand. A database written by a newer branchy is refused.
   - Saves lock only the thread being written: turns on different threads
     never wait for each other, and a turn that lost a race is re-applied by
     `record()` as with SQLite.
-- `open_store(url)`: `postgresql://` gives `PostgresStore`, `sqlite:///path`
-  or a plain path gives `SQLiteStore`. `BranchingChat(store="postgresql://...")`
-  uses it.
-- The viewer command takes `--store PATH_OR_URL` (`--db` stays as an alias and
-  is no longer required), reads `BRANCHY_STORE` when neither is given, and
-  `--thread ID` (repeatable) to show only some threads.
+- The viewer command takes `--store FILE_OR_URL` (`--db` stays as an alias and
+  is no longer required). Without either it reads `BRANCHY_STORE`, then the
+  app's `.branchy/branchy.sqlite3` in the current directory. `--thread ID`
+  (repeatable) shows only some threads.
 
 ### Changed
 
-- The viewer on a `PostgresStore` needs a thread filter: `viewer_threads=`,
+- The viewer on Postgres needs a thread filter: `viewer_threads=`,
   `viewer_app(threads=...)` or `--thread`. Without one,
   `BranchingChat(viewer=True)` and `viewer_app()` raise `ValueError` and the
   viewer command exits with a usage error, so the viewer never loads every
@@ -87,10 +82,19 @@ are unchanged, and database files from 0.4.0 open as they are.
   returned `Turn`, `await chat.aclose()` or `async with`, and
   `viewer_app()` (ASGI only). To read a thread's tree:
   `ConversationTree.from_dict(await chat.store.load(thread_id))`.
-- Stores are async. `branchy.store` is now `branchy.stores`; the `sqlite3`
-  `SQLiteStore` is replaced by one on `aiosqlite`, and `TreeStore` methods are
-  coroutines. `list_trees` is now `list_threads`, and `close` is now `aclose`.
-  A store whose `load()` is not a coroutine is refused with `TypeError`.
+- The `store=` option is removed. Conversations are always stored in SQLite,
+  in `.branchy/branchy.sqlite3` under the working directory (the 0.4.0
+  default); 0.6.0 adds `postgres_url=` for PostgreSQL. A file path,
+  `store=None` (memory only) and your own `TreeStore` are no longer accepted,
+  and `branchy.store`, `SQLiteStore` and `TreeStore` are no longer public.
+
+  ```python
+  # 0.4.0
+  BranchingChat(model="...", store="data/chat.sqlite3")
+  BranchingChat(model="...", store=None)
+  # 0.5.0: start the app from the folder that should hold .branchy/
+  BranchingChat(model="...")
+  ```
 - `RoutingDecision.thread_id` and `threads` are now `topic_id` and `topics`
   (a topic is a branch of the tree; a thread is now the whole conversation).
   Records stored by 0.4.0 still load.
@@ -117,10 +121,10 @@ are unchanged, and database files from 0.4.0 open as they are.
   returned as stored, and nothing is written. The first recorded answer wins.
 - `RoutingDecision.base_version`, `saved_version`, `stale` and
   `reclassified_from`, shown by `explain()` and in the viewer.
-- `MemoryStore` (used for `store=None`), and the async `SQLiteStore` with one
-  write and one read connection, so viewer reads never wait on a save. The
-  schema version is recorded in `PRAGMA user_version`; reads never write the
-  file.
+- SQLite runs on `aiosqlite`, with one write and one read connection, so
+  viewer reads never wait on a save. The schema version is recorded in
+  `PRAGMA user_version`; reads never write the file. The full path of the file
+  is logged at start-up (`store.sqlite`, INFO).
 - Viewer: `viewer_app(threads=...)` and `viewer_threads=` limit it to some
   threads; the page escapes every id and text, and shows stale rows.
 - `memo_size=` (default 10,000 messages) bounds the router's per-message cache.

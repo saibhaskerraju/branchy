@@ -16,20 +16,18 @@ from __future__ import annotations
 
 import asyncio
 import functools
-import inspect
 import logging
-import os
 import sys
 import time
 import uuid
 from pathlib import Path
-from typing import Iterable, Literal, Optional, Union
+from typing import Iterable, Literal, Optional
 
 from . import core, display
 from .llm import JUDGE_TIMEOUT_S, LiteLLMClient, describe_error
 from .router import RouterConfig, ThreadRouter
 from .router.judge import RoutingJudge
-from .stores import MemoryStore, SQLiteStore, StoreConflict, TreeStore, open_store
+from .stores import SQLiteStore, StoreConflict, TreeStore
 from .tree import ConversationTree
 from .turn import Turn, check_id
 
@@ -42,22 +40,21 @@ DEFAULT_VIEWER_REFRESH_SECONDS = 2
 RECORD_ATTEMPTS = 5
 
 
-def _open_store(store) -> tuple[TreeStore, bool]:
-    """(store, owned): owned stores are closed by aclose()."""
-    if store is None:
-        return MemoryStore(), True
-    if isinstance(store, (str, os.PathLike)):
-        text = os.fspath(store)
-        if "://" in text:  # never mistaken for a file path
-            return open_store(text), True
-        return SQLiteStore(DEFAULT_STORE_PATH if text == "default" else text), True
-    load = getattr(store, "load", None)
-    if load is None or not inspect.iscoroutinefunction(load):
-        raise TypeError(
-            "store must be an async TreeStore (its load() must be a coroutine "
-            f"function), a path, 'default' or None; got {type(store).__name__}"
-        )
-    return store, False
+def _open_store(postgres_url: Optional[str]) -> TreeStore:
+    """PostgresStore for a postgresql:// URL; otherwise SQLite in the file
+    .branchy/branchy.sqlite3 under the working directory (design 0005,
+    storage amendment). No I/O here: both open at the first call."""
+    if postgres_url is None:
+        path = Path(DEFAULT_STORE_PATH).resolve()
+        logger.info("store.sqlite", extra={"path": str(path)})
+        return SQLiteStore(path)
+    if not isinstance(postgres_url, str) or not postgres_url.startswith(
+            ("postgresql://", "postgres://")):
+        raise ValueError("postgres_url must be a postgresql:// URL or None (SQLite)")
+    from .stores.postgres import PostgresStore
+
+    logger.info("store.postgres")
+    return PostgresStore(postgres_url)
 
 
 class BranchingChat:
@@ -72,7 +69,7 @@ class BranchingChat:
         api_base: Optional[str] = None,
         router_config: Optional[RouterConfig] = None,
         system_prompt: Optional[str] = None,
-        store: Union[TreeStore, str, os.PathLike, None] = "default",
+        postgres_url: Optional[str] = None,
         thread_id: str = "default",
         memo_size: int = 10_000,
         viewer: bool = False,
@@ -86,9 +83,10 @@ class BranchingChat:
         add_message(), and it checks routing decisions the rules mark
         TENTATIVE (ADR 0004); FIRM decisions never call it.
 
-        store: an async TreeStore, a SQLite file path, a URL
-        (sqlite:///path, postgresql://...), "default"
-        (.branchy/branchy.sqlite3) or None (in memory).
+        postgres_url: a postgresql:// URL stores conversations in Postgres
+        (branchy-chat[postgres]); branchy creates its tables. None (the
+        default) stores them in SQLite, in .branchy/branchy.sqlite3 under
+        the working directory.
         thread_id: the default for calls that pass none.
         """
         if not model:
@@ -97,7 +95,7 @@ class BranchingChat:
         kwargs = {} if system_prompt is None else {"system_prompt": system_prompt}
         self.llm = LiteLLMClient(model=model, api_key=api_key, api_base=api_base,
                                  **kwargs)
-        self.store, self._owns_store = _open_store(store)
+        self.store = _open_store(postgres_url)
         self.router = ThreadRouter(config=router_config or RouterConfig(),
                                    memo_size=memo_size)
         # checks every TENTATIVE decision, never a FIRM one (ADR 0004)
@@ -154,10 +152,9 @@ class BranchingChat:
         await self.aclose()
 
     async def aclose(self) -> None:
-        """Stop the viewer, and close the store if this object opened it."""
+        """Stop the viewer and close the store."""
         await self.stop_viewer()
-        if self._owns_store:
-            await self.store.aclose()
+        await self.store.aclose()
 
     # ------------------------------------------------------------ route / record
 

@@ -107,7 +107,7 @@ def test_kinds_filter(script: Script):
 @pytest.mark.anyio
 async def test_chat_reviews_only_tentative_decisions(fake_llm):
     fake_llm.judge_answer = "N"
-    async with BranchingChat(model="openai/fake-model", store=None) as chat:
+    async with BranchingChat(model="openai/fake-model") as chat:
         first = await chat.add_message("who are you")  # empty thread: FIRM
         assert fake_llm.judge_calls == [] and first.decision.llm is None
         turn = await chat.add_message("can we use fastapi in that")  # TENTATIVE
@@ -125,7 +125,7 @@ async def test_chat_reviews_only_tentative_decisions(fake_llm):
 @pytest.mark.anyio
 async def test_chat_keeps_rules_when_review_fails(fake_llm):
     fake_llm.judge_answer = "no idea"
-    async with BranchingChat(model="openai/fake-model", store=None) as chat:
+    async with BranchingChat(model="openai/fake-model") as chat:
         await chat.add_message("who are you")
         d = (await chat.add_message("can we use fastapi in that")).decision
     assert d.decided_by == "rules" and d.action == "CONTINUE" and d.llm.error
@@ -137,7 +137,7 @@ async def test_chat_check_timeout_keeps_rules(fake_llm, monkeypatch):
 
     monkeypatch.setattr(branchy.chat, "JUDGE_TIMEOUT_S", 0.01)
     fake_llm.judge_answer = "N"
-    async with BranchingChat(model="openai/fake-model", store=None) as chat:
+    async with BranchingChat(model="openai/fake-model") as chat:
         await chat.add_message("who are you")
         fake_llm.delay = 1.0
         turn = await chat.route("can we use fastapi in that")

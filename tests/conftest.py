@@ -102,6 +102,13 @@ def fake_llm(monkeypatch) -> FakeLLM:
     return fake
 
 
+@pytest.fixture(autouse=True)
+def _own_working_dir(tmp_path, monkeypatch):
+    """BranchingChat keeps SQLite in .branchy/branchy.sqlite3 under the
+    working directory, so every test runs in its own."""
+    monkeypatch.chdir(tmp_path)
+
+
 @pytest.fixture
 def anyio_backend():
     """Async tests run on asyncio only (branchy does not support trio)."""
@@ -111,8 +118,10 @@ def anyio_backend():
 # ------------------------------------------------------------ stores
 
 PG_DSN = os.environ.get("BRANCHY_TEST_POSTGRES_DSN")
-# PostgresStore joins every store fixture when a test database is given
-STORE_KINDS = ["memory", "sqlite"] + (["postgres"] if PG_DSN else [])
+# Postgres joins every store fixture when a test database is given
+STORE_KINDS = ["sqlite"] + (["postgres"] if PG_DSN else [])
+# the schema BranchingChat(postgres_url=...) always uses
+CHAT_SCHEMA = "branchy"
 
 
 def pytest_sessionstart(session):
@@ -144,11 +153,9 @@ async def drop_pg_schema(schema: str) -> None:
 
 async def open_test_store(kind: str, tmp_path):
     """(store, cleanup coroutine function) for one test."""
-    from branchy.stores import MemoryStore, SQLiteStore
+    from branchy.stores import SQLiteStore
 
-    if kind == "memory":
-        store = MemoryStore()
-    elif kind == "sqlite":
+    if kind == "sqlite":
         store = SQLiteStore(tmp_path / "s.db")
     else:
         from branchy.stores import PostgresStore
@@ -161,3 +168,22 @@ async def open_test_store(kind: str, tmp_path):
             await drop_pg_schema(store.schema)
 
     return store, cleanup
+
+
+async def open_test_chat(kind: str, **kwargs):
+    """(BranchingChat, cleanup) on SQLite (in the test's working directory)
+    or on Postgres, in the fixed "branchy" schema, dropped before and after."""
+    from branchy import BranchingChat
+
+    if kind == "postgres":
+        await drop_pg_schema(CHAT_SCHEMA)
+        chat = BranchingChat(postgres_url=PG_DSN, **kwargs)
+    else:
+        chat = BranchingChat(**kwargs)
+
+    async def cleanup():
+        await chat.aclose()
+        if kind == "postgres":
+            await drop_pg_schema(CHAT_SCHEMA)
+
+    return chat, cleanup

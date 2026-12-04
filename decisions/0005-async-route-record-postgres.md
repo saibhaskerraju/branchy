@@ -67,14 +67,31 @@ branchy 0.4.0 routes, replies and saves in one synchronous call,
    awaited. Every call into the I/O-free `core.py` (parsing, routing,
    re-applying) runs through `loop.run_in_executor`.
 7. **Stores.**
-   - There is one async `TreeStore` protocol. Its `load()` is a single
-     consistent read.
+   - There is one async `TreeStore` protocol, internal to branchy. Its
+     `load()` is a single consistent read.
    - Implementations:
      - `SQLiteStore`, the default, on aiosqlite, with one write connection and
        one read connection;
-     - `MemoryStore`;
      - an optional `PostgresStore` (psycopg 3, `branchy-chat[postgres]`,
        0.6.0).
+
+   > **Amendment (before release).** SQLite and Postgres are the only
+   > databases, and the user does not configure the store beyond one option:
+   > `BranchingChat(postgres_url=None)`.
+   > - **SQLite.** With no URL, branchy keeps SQLite in
+   >   `.branchy/branchy.sqlite3` under the working directory, and logs the
+   >   path. There is no path option.
+   > - **Postgres.** With a URL, `PostgresStore` always creates its own schema
+   >   and tables. There is no `create_schema=False`, no `--create-schema`
+   >   command and no pool argument.
+   > - **Removed:** `MemoryStore`, `store=None`, `store=<path>` and passing
+   >   your own store object. `SQLiteStore`, `PostgresStore`, `TreeStore` and
+   >   `open_store` are not public API.
+   >
+   > The trade-off is that every chat writes to disk, so a read-only
+   > filesystem or a "never persist" app is no longer supported, in exchange
+   > for one storage path in development and production. The viewer command
+   > keeps `--store` (a file or a URL), because it runs outside the app.
    - The schema is unchanged, so no migration is needed.
    - Schema version 1 is recorded in `PRAGMA user_version` on SQLite and in a
      `meta` table on Postgres.

@@ -5,7 +5,8 @@ from __future__ import annotations
 
 import pytest
 
-from branchy import BranchingChat, SQLiteStore
+from branchy import BranchingChat
+from branchy.stores import SQLiteStore
 from branchy.viewer.__main__ import ENV_VAR, prepare, redact
 
 pytestmark = pytest.mark.anyio
@@ -48,8 +49,16 @@ async def test_env_is_used_when_no_option_is_given(tmp_path):
 
 
 def test_no_store_is_a_usage_error(capsys):
+    # the test runs in an empty directory: no .branchy/branchy.sqlite3 either
     err = usage_error(capsys, [], {ENV_VAR: ""})
-    assert f"no store given: pass --store PATH_OR_URL or set {ENV_VAR}" in err
+    assert "no store given and no .branchy/branchy.sqlite3 here" in err
+
+
+async def test_the_apps_default_file_is_found_in_the_current_directory(fake_llm):
+    async with BranchingChat(model="openai/fake-model") as chat:
+        await chat.add_message("hi", "hello")
+    target, store, _ = await opened([])
+    assert target == ".branchy/branchy.sqlite3" and isinstance(store, SQLiteStore)
 
 
 def test_unsupported_url_is_a_usage_error(capsys):
@@ -87,8 +96,8 @@ def test_redact_hides_the_password():
 # ------------------------------------------------------------ the filter
 
 async def test_thread_filter_limits_what_the_viewer_reads(tmp_path, fake_llm):
-    path = tmp_path / "s.db"
-    async with BranchingChat(model="openai/fake-model", store=path) as chat:
+    path = tmp_path / ".branchy" / "branchy.sqlite3"  # the app's default file
+    async with BranchingChat(model="openai/fake-model") as chat:
         await chat.add_message("How do I build an index in Postgres?", "CREATE INDEX.",
                                thread_id="a")
         await chat.add_message("Why is the sky blue?", "Rayleigh scattering.",

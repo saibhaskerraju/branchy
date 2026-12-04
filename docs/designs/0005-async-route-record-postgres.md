@@ -1405,6 +1405,47 @@ This one step replaces the sync code and deletes it. It ends with
     runs from the default branch, so both tags wait for this branch to be
     merged.
 
+### Amendment after Step 12: storage options (author decision)
+
+The author narrowed storage before the release. ADR 0005, item 7, records the
+decision. Where earlier sections of this design describe `MemoryStore`,
+`store=None`, `store=<path>`, a store object passed in, `open_store()` as
+public API, `create_schema=False`, a pool argument or `--create-schema`, this
+amendment replaces them.
+
+- **`BranchingChat(postgres_url=None)` replaces `store=`.**
+  - `None` gives `SQLiteStore` in `.branchy/branchy.sqlite3`, resolved
+    against the working directory when the object is built. The full path is
+    logged once (`store.sqlite`, INFO).
+  - A `postgresql://` or `postgres://` URL gives `PostgresStore` in the
+    `branchy` schema.
+  - Anything else raises `ValueError`.
+- **`PostgresStore(conninfo, *, schema="branchy", min_size, max_size)`.** It
+  always runs its `CREATE ... IF NOT EXISTS` statements under the advisory
+  lock on first use, then checks the schema version. The `pool=` and
+  `create_schema=` arguments, `create_schema()` and the
+  `python -m branchy.stores.postgres` command are removed. `schema=` stays
+  for the tests, which use one schema per test.
+- **Removed:**
+  - `stores/memory.py`;
+  - the public exports `MemoryStore`, `SQLiteStore`, `TreeStore` and
+    `open_store` from `branchy`.
+
+  `branchy` still exports `StoreConflict`. `branchy.stores` stays importable
+  but is internal.
+- **The viewer command** keeps `--store FILE_OR_URL`, `--db`, `BRANCHY_STORE`
+  and `--thread`. With none of the first three, it uses
+  `.branchy/branchy.sqlite3` in the current directory if that file exists;
+  otherwise it exits with a usage error.
+- **Tests:**
+  - An autouse fixture gives every test its own working directory.
+  - The memory store parameter is gone; the stores tested are SQLite and,
+    with `BRANCHY_TEST_POSTGRES_DSN`, Postgres.
+  - Postgres chat tests use the fixed `branchy` schema, which is dropped
+    before and after each test.
+  - The two-process test opens both chats with the same `postgres_url` (or
+    none), as an app does.
+
 ### Verification Plan
 
 - **Build:**

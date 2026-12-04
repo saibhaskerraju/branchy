@@ -1,13 +1,11 @@
 """PostgresStore on psycopg 3 (design 0005, §10). Needs branchy-chat[postgres].
 
-Several app instances can share one database. Loads are one REPEATABLE READ
-READ ONLY transaction; a save locks the thread's row (SELECT ... FOR UPDATE),
-so writers on one thread are serialised and different threads never block
-each other.
-
-    python -m branchy.stores.postgres --create-schema postgresql://...
-
-creates the tables once, for deployments whose app role may not CREATE.
+Several app instances can share one database. On first use the store creates
+its schema and tables itself (CREATE ... IF NOT EXISTS, under an advisory
+lock, so instances that start together do not collide); nobody creates them
+by hand. Loads are one REPEATABLE READ READ ONLY transaction; a save locks the
+thread's row (SELECT ... FOR UPDATE), so writers on one thread are serialised
+and different threads never block each other.
 """
 
 from __future__ import annotations
@@ -80,31 +78,25 @@ def _build_pg(thread_id: str, meta: tuple, nodes: list, stickers: list) -> dict:
 
 
 class PostgresStore:
-    """A TreeStore in a Postgres schema. Pass exactly one of conninfo (a
-    libpq URL or DSN; branchy opens and closes the pool) or pool (an
-    AsyncConnectionPool you own; branchy never closes it)."""
+    """A TreeStore in a Postgres schema ("branchy"; tests use their own).
+    conninfo is a libpq URL or DSN; the store opens its own pool and closes
+    it in aclose()."""
 
     # the viewer must be limited to some threads on a shared database (§12)
     requires_thread_filter = True
 
     def __init__(
         self,
-        conninfo: Optional[str] = None,
+        conninfo: str,
         *,
-        pool: Optional["AsyncConnectionPool"] = None,
         schema: str = "branchy",
         min_size: int = 1,
         max_size: int = 10,
-        create_schema: bool = True,
     ) -> None:
-        if (conninfo is None) == (pool is None):
-            raise ValueError("pass exactly one of conninfo or pool")
         self.conninfo = conninfo
         self.schema = schema
-        self._pool = pool
-        self._owns_pool = pool is None
+        self._pool: Optional["AsyncConnectionPool"] = None
         self._min_size, self._max_size = min_size, max_size
-        self._create_schema = create_schema
         self._open_lock = asyncio.Lock()
         self._ready = False
         s = sql.Identifier(schema)
@@ -140,7 +132,8 @@ class PostgresStore:
     # ------------------------------------------------------------ setup
 
     async def _get_pool(self) -> "AsyncConnectionPool":
-        """The pool, opened (once) and the schema checked on first use."""
+        """The pool, opened once; the tables are created (if missing) and
+        their schema version checked on first use."""
         if self._ready:
             return self._pool
         async with self._open_lock:
@@ -152,8 +145,7 @@ class PostgresStore:
                 await pool.open()
                 self._pool = pool
             async with self._pool.connection() as conn:
-                if self._create_schema:
-                    await self._run_ddl(conn)
+                await self._run_ddl(conn)
                 await self._check_version(conn)
             self._ready = True
         return self._pool
@@ -167,30 +159,13 @@ class PostgresStore:
             await conn.execute(self._ddl)
 
     async def _check_version(self, conn) -> None:
-        try:
-            async with conn.transaction():
-                row = await (await conn.execute(self._q["schema_version"])).fetchone()
-        except psycopg.errors.UndefinedTable:
-            raise RuntimeError(
-                f"schema {self.schema!r} has no branchy tables; run "
-                "python -m branchy.stores.postgres --create-schema <url>, or "
-                "pass create_schema=True") from None
+        async with conn.transaction():
+            row = await (await conn.execute(self._q["schema_version"])).fetchone()
         found = row[0] or 0
         if found > SCHEMA_VERSION:
             raise RuntimeError(
                 f"schema {self.schema!r}: schema version {found} is newer than "
                 f"this release supports ({SCHEMA_VERSION}); upgrade branchy-chat")
-
-    async def create_schema(self) -> None:
-        """Create the tables now (what --create-schema runs)."""
-        pool = self._pool
-        if pool is None:
-            pool = AsyncConnectionPool(self.conninfo, min_size=1, max_size=1, open=False)
-            await pool.open()
-            self._pool = pool
-        async with pool.connection() as conn:
-            await self._run_ddl(conn)
-            await self._check_version(conn)
 
     # ------------------------------------------------------------ reads
 
@@ -292,32 +267,9 @@ class PostgresStore:
                     tree_meta.get("active_root_id"), thread_id))
 
     async def aclose(self) -> None:
-        """Close the pool if branchy opened it."""
+        """Close the pool; the next call opens a new one."""
         pool, self._ready = self._pool, False
-        if pool is not None and self._owns_pool:
+        if pool is not None:
             self._pool = None
             await pool.close()
 
-
-def main() -> None:
-    import argparse
-
-    parser = argparse.ArgumentParser(prog="python -m branchy.stores.postgres")
-    parser.add_argument("--create-schema", metavar="URL", required=True,
-                        help="create the branchy tables in this database")
-    parser.add_argument("--schema", default="branchy")
-    args = parser.parse_args()
-
-    async def run() -> None:
-        store = PostgresStore(args.create_schema, schema=args.schema)
-        try:
-            await store.create_schema()
-        finally:
-            await store.aclose()
-        print(f"branchy schema {args.schema!r} is ready")
-
-    asyncio.run(run())
-
-
-if __name__ == "__main__":
-    main()

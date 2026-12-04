@@ -6,7 +6,8 @@ import sys
 
 import pytest
 
-from branchy import BranchingChat, ConversationTree, MemoryStore, SQLiteStore
+from branchy import BranchingChat, ConversationTree
+from branchy.stores import SQLiteStore
 from branchy.viewer.core import ViewerCore
 
 CANNED = {
@@ -48,7 +49,7 @@ async def asgi_get(app, path, query="", headers=()):
 @anyio
 async def test_history_is_the_path_to_root(tmp_path, fake_llm):
     fake_llm.replies = CANNED
-    async with BranchingChat(model=MODEL, store=tmp_path / "b.sqlite3") as chat:
+    async with BranchingChat(model=MODEL) as chat:
         for m in CANNED:
             await chat.add_message(m)
     h = fake_llm.histories()
@@ -60,53 +61,59 @@ async def test_history_is_the_path_to_root(tmp_path, fake_llm):
 
 def test_model_is_required():
     with pytest.raises(ValueError):
-        BranchingChat(model="", store=None)
+        BranchingChat(model="")
 
 
-def test_sync_store_is_refused():
-    class SyncStore:
-        def load(self, thread_id):
-            return None
+def test_sqlite_by_default_in_the_working_directory(tmp_path, caplog):
+    import logging
 
-    with pytest.raises(TypeError, match="async TreeStore"):
-        BranchingChat(model=MODEL, store=SyncStore())
+    with caplog.at_level(logging.INFO, logger="branchy"):
+        chat = BranchingChat(model=MODEL)
+    assert isinstance(chat.store, SQLiteStore)
+    path = tmp_path / ".branchy" / "branchy.sqlite3"
+    assert chat.store.path == str(path)
+    assert [r.path for r in caplog.records if r.getMessage() == "store.sqlite"] == [str(path)]
 
 
-def test_store_urls_go_through_open_store(tmp_path):
-    from branchy import open_store
+def test_postgres_url_selects_postgres():
     from branchy.stores import PostgresStore
 
-    chat = BranchingChat(model=MODEL, store=f"sqlite:///{tmp_path}/x.db")
-    assert isinstance(chat.store, SQLiteStore) and chat.store.path == f"{tmp_path}/x.db"
-    pg = BranchingChat(model=MODEL, store="postgresql://u:p@localhost/db")
-    assert isinstance(pg.store, PostgresStore)  # no I/O until the first call
-    assert isinstance(open_store("plain/path.db"), SQLiteStore)
-    with pytest.raises(ValueError, match="unsupported store URL"):
-        BranchingChat(model=MODEL, store="redis://localhost")
+    chat = BranchingChat(model=MODEL, postgres_url="postgresql://u:p@localhost/db")
+    assert isinstance(chat.store, PostgresStore)  # no I/O until the first call
+    assert isinstance(BranchingChat(model=MODEL, postgres_url="postgres://h/db").store,
+                      PostgresStore)
+    for bad in ("sqlite:///x.db", "x.db", "redis://localhost"):
+        with pytest.raises(ValueError, match="postgres_url must be"):
+            BranchingChat(model=MODEL, postgres_url=bad)
+
+
+def test_there_is_no_store_option():
+    with pytest.raises(TypeError):
+        BranchingChat(model=MODEL, store=None)
 
 
 def test_postgres_viewer_needs_a_thread_filter():
     with pytest.raises(ValueError, match="thread filter"):
-        BranchingChat(model=MODEL, store="postgres://u:p@localhost/db", viewer=True)
-    chat = BranchingChat(model=MODEL, store="postgres://u:p@localhost/db")
+        BranchingChat(model=MODEL, postgres_url="postgres://u:p@localhost/db",
+                      viewer=True)
+    chat = BranchingChat(model=MODEL, postgres_url="postgres://u:p@localhost/db")
     with pytest.raises(ValueError, match="thread filter"):
         chat.viewer_app()
     chat.viewer_app(threads=["t1"])  # fine with a filter
 
 
 @anyio
-async def test_reload_from_store_routes_identically(tmp_path, fake_llm):
-    path = tmp_path / "b.sqlite3"
+async def test_reload_from_store_routes_identically(fake_llm):
     fake_llm.replies = CANNED
     prompt = "Should the healthcheck use curl or wget?"
-    async with BranchingChat(model=MODEL, store=path, thread_id="t") as chat:
+    async with BranchingChat(model=MODEL, thread_id="t") as chat:
         for m in CANNED:
             await chat.add_message(m)
         live = (await chat.route(prompt, message_id="q")).decision
         tree = ConversationTree.from_dict(await chat.store.load("t"))
         assert len(tree.messages) == 6
         direct = chat.router.route(tree, prompt)
-    async with BranchingChat(model=MODEL, store=path, thread_id="t") as chat:
+    async with BranchingChat(model=MODEL, thread_id="t") as chat:
         again = (await chat.route(prompt, message_id="q")).decision
     assert again.model_dump() == live.model_dump()
     assert (direct.action, direct.target_message_id) == (live.action, live.target_message_id)
@@ -114,7 +121,7 @@ async def test_reload_from_store_routes_identically(tmp_path, fake_llm):
 
 @anyio
 async def test_reply_to_and_new_topic_through_chat(fake_llm):
-    async with BranchingChat(model=MODEL, store=None) as chat:
+    async with BranchingChat(model=MODEL) as chat:
         await chat.add_message("How do I deploy a Flask app with Docker?")
         a1 = await chat.message_id("A1")
         await chat.add_message("How do I add a healthcheck to the container?")
@@ -131,7 +138,7 @@ async def test_reply_to_and_new_topic_through_chat(fake_llm):
 @anyio
 async def test_readable_views(fake_llm):
     fake_llm.replies = CANNED
-    async with BranchingChat(model=MODEL, store=None) as chat:
+    async with BranchingChat(model=MODEL) as chat:
         await chat.add_message("How do I deploy a Flask app with Docker?")
         t2 = await chat.add_message("How do I add a healthcheck to the container?")
         assert t2.answer == CANNED["How do I add a healthcheck to the container?"]
@@ -150,7 +157,7 @@ async def test_readable_views(fake_llm):
 
 @anyio
 async def test_script_tag_id_is_rejected(fake_llm):
-    async with BranchingChat(model=MODEL, store=None) as chat:
+    async with BranchingChat(model=MODEL) as chat:
         with pytest.raises(ValueError):
             await chat.route("hi", message_id="<script>alert(1)</script>")
         with pytest.raises(ValueError):
@@ -159,7 +166,7 @@ async def test_script_tag_id_is_rejected(fake_llm):
 
 @anyio
 async def test_export_viewer_html(tmp_path, fake_llm):
-    async with BranchingChat(model=MODEL, store=None) as chat:
+    async with BranchingChat(model=MODEL) as chat:
         await chat.add_message("How do I deploy a Flask app with Docker?",
                                "Use </script> carefully.")
         out = tmp_path / "v" / "page.html"
@@ -195,7 +202,7 @@ def test_refresh_stickers_matches_build_sticker():
 @anyio
 async def test_viewer_app_serves_the_conversation(tmp_path, fake_llm):
     fake_llm.replies = CANNED
-    async with BranchingChat(model=MODEL, store=tmp_path / "b.sqlite3") as chat:
+    async with BranchingChat(model=MODEL) as chat:
         for m in CANNED:
             await chat.add_message(m)
         app = chat.viewer_app()
@@ -219,7 +226,7 @@ async def test_viewer_app_serves_the_conversation(tmp_path, fake_llm):
 
 @anyio
 async def test_viewer_skips_snapshot_when_version_unchanged(tmp_path, fake_llm):
-    async with BranchingChat(model=MODEL, store=tmp_path / "b.sqlite3") as chat:
+    async with BranchingChat(model=MODEL) as chat:
         await chat.add_message("How do I deploy a Flask app with Docker?")
         loads = []
 
@@ -241,7 +248,7 @@ async def test_viewer_skips_snapshot_when_version_unchanged(tmp_path, fake_llm):
 
 @anyio
 async def test_same_message_id_in_two_threads_has_its_own_detail(fake_llm):
-    async with BranchingChat(model=MODEL, store=None) as chat:
+    async with BranchingChat(model=MODEL) as chat:
         await chat.add_message("How do I deploy a Flask app with Docker?", "docker",
                                thread_id="a", message_id="m1")
         await chat.add_message("Give me a vegan pasta sauce recipe", "pasta",
@@ -258,7 +265,7 @@ async def test_same_message_id_in_two_threads_has_its_own_detail(fake_llm):
 
 @anyio
 async def test_viewer_thread_filter(fake_llm):
-    async with BranchingChat(model=MODEL, store=None) as chat:
+    async with BranchingChat(model=MODEL) as chat:
         await chat.add_message("first", "one", thread_id="a")
         await chat.add_message("second", "two", thread_id="b")
         app = chat.viewer_app(threads=["b"])
@@ -309,7 +316,7 @@ async def http_get(url: str, path: str) -> tuple[int, bytes]:
 
 @anyio
 async def test_asyncio_server(fake_llm):
-    async with BranchingChat(model=MODEL, store=None, viewer_port=0) as chat:
+    async with BranchingChat(model=MODEL, viewer_port=0) as chat:
         await chat.add_message("How do I deploy a Flask app with Docker?", "docker")
         await chat.start_viewer()
         url = chat.viewer_url
@@ -330,7 +337,7 @@ def test_viewer_true_starts_under_asyncio_run(fake_llm, monkeypatch):
         monkeypatch.delitem(sys.modules, name, raising=False)
 
     async def main():
-        chat = BranchingChat(model=MODEL, store=None, viewer=True, viewer_port=0)
+        chat = BranchingChat(model=MODEL, viewer=True, viewer_port=0)
         await chat.add_message("hi", "hello")
         url = chat.viewer_url
         status, _ = await http_get(url, "/api/tree")
@@ -347,7 +354,7 @@ def test_viewer_auto_is_suppressed_under_a_web_server(fake_llm, monkeypatch):
     monkeypatch.setitem(sys.modules, "uvicorn", types.ModuleType("uvicorn"))
 
     async def main():
-        chat = BranchingChat(model=MODEL, store=None, viewer=True, viewer_port=0)
+        chat = BranchingChat(model=MODEL, viewer=True, viewer_port=0)
         await chat.add_message("hi", "hello")
         url = chat.viewer_url
         await chat.start_viewer()  # a direct call counts as "allow"
@@ -360,20 +367,15 @@ def test_viewer_auto_is_suppressed_under_a_web_server(fake_llm, monkeypatch):
 
 
 def test_one_event_loop_only(fake_llm):
-    chat = BranchingChat(model=MODEL, store=None)
+    chat = BranchingChat(model=MODEL)
     asyncio.run(chat.add_message("hi", "hello"))
     with pytest.raises(RuntimeError, match="another event loop"):
         asyncio.run(chat.add_message("again", "hello"))
 
 
 @anyio
-async def test_owned_store_is_closed_and_passed_store_is_not(tmp_path, fake_llm):
-    store = SQLiteStore(tmp_path / "s.db")
-    async with BranchingChat(model=MODEL, store=store) as chat:
+async def test_aclose_closes_the_store_and_data_survives(fake_llm):
+    async with BranchingChat(model=MODEL) as chat:
         await chat.add_message("hi", "hello")
-    assert await store.version("default") == 1  # still usable
-    await store.aclose()
-    mem = MemoryStore()
-    async with BranchingChat(model=MODEL, store=mem) as chat:
-        await chat.add_message("hi", "hello")
-    assert await mem.version("default") == 1
+    async with BranchingChat(model=MODEL) as again:  # an app restart
+        assert await again.store.version("default") == 1

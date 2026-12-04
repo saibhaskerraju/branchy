@@ -9,7 +9,7 @@ import sqlite3
 
 import pytest
 
-from branchy.stores import MemoryStore, SQLiteStore, StoreConflict, TreeStore
+from branchy.stores import SQLiteStore, StoreConflict, TreeStore
 
 from conftest import PG_DSN, STORE_KINDS, open_test_store  # noqa: E402
 
@@ -115,8 +115,7 @@ async def test_aclose_then_reuse(store):
     await save(store, "t", 1, 0)
     await store.aclose()
     await store.aclose()  # twice is fine
-    if not isinstance(store, MemoryStore):  # reopens lazily
-        assert await store.version("t") == 1
+    assert await store.version("t") == 1  # reopens lazily
 
 
 async def test_load_concurrent_with_saves_is_never_mixed(store):
@@ -325,48 +324,28 @@ async def test_postgres_newer_schema_version_is_refused():
 
 
 @needs_pg
-async def test_postgres_without_create_schema_needs_the_tables():
-    from branchy.stores import PostgresStore
-    from conftest import drop_pg_schema, fresh_pg_schema
-
-    schema = fresh_pg_schema()
-    store = PostgresStore(PG_DSN, schema=schema, create_schema=False)
-    try:
-        with pytest.raises(RuntimeError, match="--create-schema"):
-            await store.load("t")
-        await store.create_schema()  # what the CLI runs
-        await store.aclose()
-        assert await store.load("t") is None
-    finally:
-        await store.aclose()
-        await drop_pg_schema(schema)
-
-
-@needs_pg
-async def test_postgres_pool_passed_in_is_not_closed():
-    from psycopg_pool import AsyncConnectionPool
+async def test_postgres_creates_its_tables_and_keeps_them():
+    """Nobody creates tables by hand: the first call creates the schema, and
+    a later instance (an app restart) finds the data and creates nothing."""
+    import psycopg
 
     from branchy.stores import PostgresStore
     from conftest import drop_pg_schema, fresh_pg_schema
 
     schema = fresh_pg_schema()
-    pool = AsyncConnectionPool(PG_DSN, min_size=1, max_size=2, open=False)
-    await pool.open()
-    store = PostgresStore(pool=pool, schema=schema)
+    store = PostgresStore(PG_DSN, schema=schema)
     try:
+        assert await store.load("t") is None  # schema and tables created here
         await save(store, "t", 1, 0)
         await store.aclose()
-        assert not pool.closed
+        again = PostgresStore(PG_DSN, schema=schema)
+        assert [n["message_id"] for n in (await again.load("t"))["nodes"]] == ["u1", "a1"]
+        await again.aclose()
+        async with await psycopg.AsyncConnection.connect(PG_DSN) as c:
+            rows = await (await c.execute(
+                "SELECT table_name FROM information_schema.tables "
+                "WHERE table_schema=%s ORDER BY 1", (schema,))).fetchall()
+        assert [r[0] for r in rows] == ["meta", "nodes", "stickers", "trees"]
     finally:
-        await pool.close()
+        await store.aclose()
         await drop_pg_schema(schema)
-
-
-def test_postgres_store_needs_exactly_one_source():
-    pytest.importorskip("psycopg")
-    from branchy.stores import PostgresStore
-
-    with pytest.raises(ValueError):
-        PostgresStore()
-    with pytest.raises(ValueError):
-        PostgresStore("postgresql://x", pool=object())

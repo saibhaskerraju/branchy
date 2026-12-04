@@ -1,4 +1,4 @@
-"""route() and record() through BranchingChat, on every store (design 0005, §7)."""
+"""route() and record() through BranchingChat, on SQLite and Postgres (design 0005, §7)."""
 
 from __future__ import annotations
 
@@ -7,28 +7,32 @@ import logging
 
 import pytest
 
-from branchy import BranchingChat, MemoryStore, SQLiteStore, StoreConflict, Turn
+from branchy import BranchingChat, StoreConflict, Turn
 
 MODEL = "openai/fake-model"
 PG = ("How do I build an index in Postgres?", "Use CREATE INDEX on the column.")
 FOLLOW = "And a partial index?"
 
-from conftest import PG_DSN, STORE_KINDS, open_test_store  # noqa: E402
+from conftest import PG_DSN, STORE_KINDS, open_test_chat  # noqa: E402
 
 pytestmark = pytest.mark.anyio
 
 
 @pytest.fixture(params=STORE_KINDS)
-async def store(request, tmp_path):
-    s, cleanup = await open_test_store(request.param, tmp_path)
-    yield s
+def kind(request):
+    return request.param
+
+
+@pytest.fixture
+async def chat(kind, fake_llm):
+    c, cleanup = await open_test_chat(kind, model=MODEL, thread_id="t")
+    yield c
     await cleanup()
 
 
 @pytest.fixture
-async def chat(store, fake_llm):
-    async with BranchingChat(model=MODEL, store=store, thread_id="t") as c:
-        yield c
+def store(chat):
+    return chat.store
 
 
 async def stored_ids(store, thread="t"):
@@ -147,11 +151,13 @@ async def test_store_error_propagates_and_retry_stores_once(chat, store, monkeyp
     assert (await stored_ids(store)).count("u2") == 1
 
 
-async def test_turn_round_trips_and_is_recorded_by_another_object(chat, store, fake_llm):
+async def test_turn_round_trips_and_is_recorded_by_another_object(chat, store, kind,
+                                                                  fake_llm):
     await chat.add_message(*PG, message_id="u1")
     turn = await chat.route(FOLLOW, message_id="u2")
     data = turn.model_dump(mode="json")
-    async with BranchingChat(model=MODEL, store=store, thread_id="t") as other:
+    url = PG_DSN if kind == "postgres" else None  # same database, another object
+    async with BranchingChat(model=MODEL, postgres_url=url, thread_id="t") as other:
         saved = await other.record(Turn.model_validate(data), "Add a WHERE clause.")
     assert saved.answer == "Add a WHERE clause." and "u2" in await stored_ids(store)
 

@@ -6,9 +6,10 @@
 Serves the standalone viewer over a store the app writes elsewhere: a SQLite
 file (for example on a mounted volume while the app runs in Docker) or a
 Postgres database. The store comes from --store, then --db (an alias), then
-the BRANCHY_STORE environment variable. --thread (repeatable) limits the
-viewer to those threads; it is required for postgresql:// URLs (design 0005,
-§12).
+the BRANCHY_STORE environment variable, then the app's default SQLite file,
+.branchy/branchy.sqlite3 in the current directory. --thread (repeatable)
+limits the viewer to those threads; it is required for postgresql:// URLs
+(design 0005, §12).
 """
 
 from __future__ import annotations
@@ -16,6 +17,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import os
+from pathlib import Path
 from typing import Optional
 from urllib.parse import urlsplit, urlunsplit
 
@@ -25,6 +27,8 @@ from .providers import store_providers
 from .server import TreeViewer
 
 ENV_VAR = "BRANCHY_STORE"
+# where BranchingChat keeps SQLite, relative to the directory it runs in
+DEFAULT_SQLITE = Path(".branchy") / "branchy.sqlite3"
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -32,7 +36,8 @@ def build_parser() -> argparse.ArgumentParser:
         prog="python -m branchy.viewer",
         description="Read-only viewer over a branchy store.")
     parser.add_argument("--store", help="SQLite path, sqlite:///path or "
-                        f"postgresql:// URL (default: ${ENV_VAR})")
+                        f"postgresql:// URL (default: ${ENV_VAR}, then "
+                        f"{DEFAULT_SQLITE} here)")
     parser.add_argument("--db", help="alias of --store")
     parser.add_argument("--thread", action="append", dest="threads", metavar="ID",
                         help="show only this thread (repeatable; required for Postgres)")
@@ -43,8 +48,12 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def resolve_store(args: argparse.Namespace, environ=os.environ) -> Optional[str]:
-    """--store, then --db, then BRANCHY_STORE; None when none is given."""
-    return args.store or args.db or environ.get(ENV_VAR) or None
+    """--store, then --db, then BRANCHY_STORE, then the default SQLite file
+    in the current directory if it exists; None otherwise."""
+    target = args.store or args.db or environ.get(ENV_VAR)
+    if target:
+        return target
+    return str(DEFAULT_SQLITE) if DEFAULT_SQLITE.is_file() else None
 
 
 def redact(target: str) -> str:
@@ -65,7 +74,8 @@ def prepare(argv: Optional[list[str]] = None, environ=os.environ):
     args = parser.parse_args(argv)
     target = resolve_store(args, environ)
     if target is None:
-        parser.error(f"no store given: pass --store PATH_OR_URL or set {ENV_VAR}")
+        parser.error(f"no store given and no {DEFAULT_SQLITE} here: pass "
+                     f"--store PATH_OR_URL or set {ENV_VAR}")
     try:
         threads = (None if args.threads is None
                    else [check_id(t, "thread_id") for t in args.threads])
