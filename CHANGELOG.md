@@ -7,11 +7,108 @@ minor versions may contain breaking changes.
 
 ## [Unreleased]
 
-### Fixed
+## [0.5.0] - 2026-12-04
 
-- A failed save (for example, two write conflicts in a row) no longer leaves the
-  unsaved turn in the in-memory tree. The chat reloads the stored tree before
-  raising, so later messages route only against turns that were actually saved.
+The API is now async only and split into `route()` and `record()`, so any
+agent SDK can use branchy's routed history before its own model runs
+([ADR 0005](decisions/0005-async-route-record-postgres.md)). Routing results
+are unchanged, and database files from 0.4.0 open as they are.
+
+### Breaking changes
+
+- **Every `BranchingChat` method is a coroutine.** Run your whole program in
+  one `asyncio.run(main())`, and create the chat inside it: a chat object is
+  bound to the event loop of its first call, and a call from another loop
+  raises `RuntimeError`.
+
+  ```python
+  # 0.4.0
+  with BranchingChat(model="gpt-4o-mini") as chat:
+      chat.add_message("How do I build an index?")
+      print(chat.last_reply, chat.describe())
+
+  # 0.5.0
+  async def main():
+      async with BranchingChat(model="gpt-4o-mini") as chat:
+          turn = await chat.add_message("How do I build an index?")
+          print(turn.answer, await chat.describe(turn))
+
+  asyncio.run(main())
+  ```
+
+- `add_message()` returns a `Turn` (the reply is `turn.answer`, the user
+  message id is `turn.message_id`), where it returned the message id. Its first
+  parameter is now `prompt` (was `user_message`).
+- The constructor argument `tree_id=` is now `thread_id=`. It is only the
+  default: every method takes `thread_id=`, so one object serves many
+  conversations.
+- `describe(turn)` and `explain(turn)` take a `Turn`, where they took an
+  optional decision.
+- Removed from `BranchingChat`: `tree`, `last_decision`, `last_message_id`,
+  `last_reply`, `close()`, sync `with`, and `viewer_app(kind=)`. Use the
+  returned `Turn`, `await chat.aclose()` or `async with`, and
+  `viewer_app()` (ASGI only). To read a thread's tree:
+  `ConversationTree.from_dict(await chat.store.load(thread_id))`.
+- Stores are async. `branchy.store` is now `branchy.stores`; the `sqlite3`
+  `SQLiteStore` is replaced by one on `aiosqlite`, and `TreeStore` methods are
+  coroutines. `list_trees` is now `list_threads`, and `close` is now `aclose`.
+  A store whose `load()` is not a coroutine is refused with `TypeError`.
+- `RoutingDecision.thread_id` and `threads` are now `topic_id` and `topics`
+  (a topic is a branch of the tree; a thread is now the whole conversation).
+  Records stored by 0.4.0 still load.
+- `LiteLLMClient.complete()` and `reply()` are now `acomplete()` and
+  `areply()`. `RoutingJudge.review()` and its completion-function argument are
+  removed: use `prepare()`, your own model call, then `conclude()`.
+  `RoutingJudge.from_litellm()` returns a `(judge, acomplete)` pair.
+- The viewer: `viewer.wsgi_app` and the threaded `TreeViewer` are removed.
+  `TreeViewer` runs on asyncio (`await start()`, `await stop()`), and viewer
+  providers are async callables. The node detail route is now
+  `/api/node?thread=<thread_id>&id=<message_id>`.
+- Message and thread ids must match `^[A-Za-z0-9._:-]{1,128}$`.
+
+### Added
+
+- `route(prompt, *, thread_id, message_id, reply_to, new_topic)` returns a
+  `Turn` with the routed history (`turn.messages`) and writes nothing;
+  `record(turn, final_answer)` saves it. `add_message()` is `route()`, the
+  reply, then `record()`.
+- `Turn`: a serialisable value (`thread_id`, `message_id`, `prompt`,
+  `decision`, `history`, `messages`, `base_version`, `replayed`, `answer`) that
+  another process can record.
+- Safe retries: with a `message_id`, a turn that is already recorded is
+  returned as stored, and nothing is written. The first recorded answer wins.
+- `RoutingDecision.base_version`, `saved_version`, `stale` and
+  `reclassified_from`, shown by `explain()` and in the viewer.
+- `MemoryStore` (used for `store=None`), and the async `SQLiteStore` with one
+  write and one read connection, so viewer reads never wait on a save. The
+  schema version is recorded in `PRAGMA user_version`; reads never write the
+  file.
+- Viewer: `viewer_app(threads=...)` and `viewer_threads=` limit it to some
+  threads; the page escapes every id and text, and shows stale rows.
+- `memo_size=` (default 10,000 messages) bounds the router's per-message cache.
+- Structured log events on the `branchy` logger (`route.decided`,
+  `route.replayed`, `check.failed`, `record.saved`, `record.duplicate`,
+  `record.stale`, `record.conflict_retry`, `record.gave_up`), with no message
+  text.
+- `examples/openai_sdk.py`, and a README section on using branchy with your own
+  agent SDK.
+- `eval/summary.py --check-baseline` (run in CI and by `make eval`) fails when
+  any routing result changes; `tools/bench_calls.py` times the per-call work.
+
+### Changed
+
+- **Conflicts are re-applied, not re-routed.** When another turn was saved on
+  the thread between `route()` and `record()`, branchy keeps the placement your
+  model's history came from, recomputes only the action (for example
+  `CONTINUE` becomes `FORK`), and marks the decision `stale`. It tries up to 5
+  times, then raises `StoreConflict`; calling `record()` again with the same
+  `Turn` is safe. 0.4.0 routed again and retried once.
+- branchy keeps no conversation in memory: every call loads the thread from the
+  store. Routing, parsing and other CPU work run in the event loop's executor.
+- The standalone viewer starts only when a web server module (uvicorn,
+  hypercorn, gunicorn, daphne, granian) is not loaded, under
+  `viewer_policy="auto"`; a running event loop is no longer taken as a sign of
+  a web server. A direct `await chat.start_viewer()` always starts it.
 
 ## [0.4.0] - 2026-11-21
 
