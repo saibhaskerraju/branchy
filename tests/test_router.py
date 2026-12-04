@@ -168,10 +168,10 @@ def test_decisions_are_deterministic(router):
         for d in s.decisions:
             dump = d.model_dump()
             dump["target_message_id"] = index.get(d.target_message_id)
-            dump["thread_id"] = index.get(d.thread_id)
+            dump["topic_id"] = index.get(d.topic_id)
             for c in dump["candidates"]:
                 c["node_id"], c["root_id"] = index[c["node_id"]], index[c["root_id"]]
-            for t in dump["threads"]:
+            for t in dump["topics"]:
                 t["root_id"] = index[t["root_id"]]
             for g in dump["gates"]:
                 g["note"] = ""

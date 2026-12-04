@@ -40,6 +40,21 @@ def test_override_to_new_topic(script: Script):
     assert out.llm.router_target == script.A(1) and not out.llm.agreed
 
 
+def test_override_to_another_topic_sets_its_topic_id(script: Script):
+    script.say("How do I build an index in Postgres?", "Use CREATE INDEX.")
+    script.say("who are you", "I'm an AI assistant. I can help with code and writing.")
+    msg = "can we use fastapi in that"  # TENTATIVE, placed under "who are you"
+    d = script.router.route(script.tree, msg)
+    assert d.tentative and d.topic_id == script.U(2)
+    judge = RoutingJudge(fake("A"))
+    letters = "ABCDEFGHIJKLM"
+    opts = judge.options(script.tree, d, script.router)
+    letter = letters[opts.index(script.A(1))]  # the Postgres topic's latest reply
+    out = RoutingJudge(fake(letter)).review(script.tree, msg, d, script.router)
+    assert out.decided_by == "llm" and out.target_message_id == script.A(1)
+    assert out.topic_id == script.U(1)
+
+
 def test_options_most_recent_first_then_new(script: Script):
     script.say("How do I build an index in Postgres?", "Use CREATE INDEX.")
     script.say("Give me a vegan pasta sauce recipe", "Tomato-basil with cashews.")

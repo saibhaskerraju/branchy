@@ -10,7 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Literal, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import AliasChoices, BaseModel, Field
 
 from ..tree import ConversationTree
 from .embed import RouterData, Vec, cosine, load_router_data
@@ -116,11 +116,22 @@ class RoutingDecision(BaseModel):
     cues: list[str] = Field(default_factory=list)
     best_rel: Optional[float] = None
     background: Optional[float] = None
-    thread_id: Optional[str] = None
-    threads: list[ThreadScore] = Field(default_factory=list)
+    # the topic the message joins (id of the topic's first user message);
+    # 0.4.0 records stored it as "thread_id", so both names are read
+    topic_id: Optional[str] = Field(
+        default=None, validation_alias=AliasChoices("topic_id", "thread_id")
+    )
+    topics: list[ThreadScore] = Field(
+        default_factory=list, validation_alias=AliasChoices("topics", "threads")
+    )
     candidates: list[CandidateScore] = Field(default_factory=list)
     gates: list[GateCheck] = Field(default_factory=list)
     data_id: str = ""
+    # set when the turn is saved (record()); None for decisions never saved
+    base_version: Optional[int] = None   # the thread's version when routed
+    saved_version: Optional[int] = None  # the thread's version after the save
+    stale: bool = False  # another turn was saved between routing and saving
+    reclassified_from: Optional[Action] = None  # action at routing time, if it changed
 
     @property
     def tentative(self) -> bool:
@@ -273,7 +284,7 @@ class ThreadRouter:
             confidence="FIRM",
             decided_by="explicit",
             reason=reason,
-            thread_id=state.root_of.get(target) if target else None,
+            topic_id=state.root_of.get(target) if target else None,
             data_id=self.data.data_id,
         )
 
@@ -550,8 +561,8 @@ class ThreadRouter:
             cues=cues.names(),
             best_rel=best,
             background=_r(bg),
-            thread_id=thread if target else None,
-            threads=thread_rows,
+            topic_id=thread if target else None,
+            topics=thread_rows,
             candidates=ranked[: cfg.max_candidates_reported],
             gates=gates,
             data_id=self.data.data_id,

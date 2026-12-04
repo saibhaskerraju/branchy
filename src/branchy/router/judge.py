@@ -98,7 +98,7 @@ class RoutingJudge:
     ) -> list[Optional[str]]:
         """Placements offered, most recently active thread first; None = new topic."""
         state = derive_state(tree, router.config.activity_decay)
-        ranked = [t.root_id for t in decision.threads]  # router's thread ranking
+        ranked = [t.root_id for t in decision.topics]  # router's topic ranking
         by_recency = sorted(
             state.thread_leaf,
             key=lambda r: tree.messages[state.thread_leaf[r]].created_seq,
@@ -191,7 +191,7 @@ class RoutingJudge:
             "llm": review,
             "action": action,
             "target_message_id": target,
-            "thread_id": state.root_of.get(target) if target else None,
+            "topic_id": state.root_of.get(target) if target else None,
             "decided_by": "llm",
             "reason": decision.reason
             + f" | llm chose {review.choice}: {action.lower()} (rules said "
@@ -199,9 +199,9 @@ class RoutingJudge:
         })
 
 
-def _parse_letter(answer: str, n_threads: int) -> Optional[str]:
+def _parse_letter(answer: str, n_topics: int) -> Optional[str]:
     """The first standalone option letter in the answer, if valid."""
-    valid = set(_LETTERS[:n_threads]) | {_NEW_LETTER}
+    valid = set(_LETTERS[:n_topics]) | {_NEW_LETTER}
     for m in re.finditer(r"\b([A-Z])\b", answer.strip().upper()):
         if m.group(1) in valid:
             return m.group(1)

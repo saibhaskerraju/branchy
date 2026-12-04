@@ -342,10 +342,11 @@ HTML = r"""<!DOCTYPE html>
         });
         html += "</table>";
       }
-      if (r.threads && r.threads.length) {
-        html += "<h3>Threads</h3><table><tr><th>thread</th><th>best rel</th>" +
+      var topics = r.topics || r.threads;  // 0.4.0 records say "threads"
+      if (topics && topics.length) {
+        html += "<h3>Topics</h3><table><tr><th>topic</th><th>best rel</th>" +
           "<th>prior</th><th>score</th><th>eligible</th></tr>";
-        r.threads.forEach(function (t) {
+        topics.forEach(function (t) {
           html += "<tr><td>" + esc(short(t.root_id)) + "</td><td>" +
             f(t.best_rel) + "</td><td>" + f(t.prior) + "</td><td>" +
             f(t.score) + "</td><td>" + (t.eligible ? "yes" : "no") + "</td></tr>";
