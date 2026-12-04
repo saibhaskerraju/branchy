@@ -52,8 +52,6 @@ turn = await chat.record(turn, answer)
 - If another turn was saved in between, `record()` keeps the placement and marks it `stale`.
 - Ids must match `^[A-Za-z0-9._:-]{1,128}$`.
 
-Examples: [`examples/openai_sdk.py`](https://github.com/saibhaskerraju/branchy/blob/master/examples/openai_sdk.py), [`examples/terminal.py`](https://github.com/saibhaskerraju/branchy/blob/master/examples/terminal.py), [`examples/terminal_postgres.py`](https://github.com/saibhaskerraju/branchy/blob/master/examples/terminal_postgres.py).
-
 ## Routing
 
 | Action | Effect |
