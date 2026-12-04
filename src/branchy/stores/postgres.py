@@ -63,6 +63,16 @@ INSERT INTO {s}.meta(schema_version)
 """
 
 
+def check_event_loop(loop: asyncio.AbstractEventLoop) -> None:
+    """psycopg's async mode cannot run on asyncio's ProactorEventLoop, the
+    default on Windows. Fail with what to do instead of psycopg's error."""
+    if type(loop).__name__ == "ProactorEventLoop":
+        raise RuntimeError(
+            "PostgreSQL (psycopg) cannot run on asyncio's ProactorEventLoop, the "
+            "Windows default. Run the app on a SelectorEventLoop: "
+            "asyncio.run(main(), loop_factory=asyncio.SelectorEventLoop).")
+
+
 def _rows_for_build(meta: tuple, nodes: list, stickers: list) -> tuple:
     """Postgres rows in the shape _build takes (timestamps as ISO text)."""
     nodes = [(r[0], r[1], r[2], r[3], r[4],
@@ -136,6 +146,7 @@ class PostgresStore:
         their schema version checked on first use."""
         if self._ready:
             return self._pool
+        check_event_loop(asyncio.get_running_loop())
         async with self._open_lock:
             if self._ready:
                 return self._pool

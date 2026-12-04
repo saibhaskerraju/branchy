@@ -26,6 +26,9 @@ Nothing from 0.5.0 changes or is removed.
   - Saves lock only the thread being written: turns on different threads
     never wait for each other, and a turn that lost a race is re-applied by
     `record()` as with SQLite.
+  - On Windows, psycopg cannot use asyncio's default ProactorEventLoop. The
+    first database call raises a `RuntimeError` that says to run the app on a
+    `SelectorEventLoop`.
 - The viewer command takes `--store FILE_OR_URL` (`--db` stays as an alias and
   is no longer required). Without either it reads `BRANCHY_STORE`, then the
   app's `.branchy/branchy.sqlite3` in the current directory. `--thread ID`

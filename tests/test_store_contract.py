@@ -349,3 +349,34 @@ async def test_postgres_creates_its_tables_and_keeps_them():
     finally:
         await store.aclose()
         await drop_pg_schema(schema)
+
+
+def test_postgres_refuses_the_windows_proactor_loop_clearly():
+    """psycopg async cannot run on ProactorEventLoop (the Windows default);
+    branchy says how to fix it before psycopg fails less clearly."""
+    pytest.importorskip("psycopg")
+    from branchy.stores.postgres import check_event_loop
+
+    class ProactorEventLoop:  # stands in for Windows' loop on any platform
+        pass
+
+    with pytest.raises(RuntimeError, match="loop_factory=asyncio.SelectorEventLoop"):
+        check_event_loop(ProactorEventLoop())
+    loop = asyncio.new_event_loop()  # a selector loop on Linux and macOS
+    try:
+        check_event_loop(loop)
+    finally:
+        loop.close()
+
+
+async def test_postgres_checks_the_loop_before_connecting(monkeypatch):
+    pytest.importorskip("psycopg")
+    from branchy.stores import postgres
+
+    def refuse(loop):
+        raise RuntimeError("wrong loop")
+
+    monkeypatch.setattr(postgres, "check_event_loop", refuse)
+    store = postgres.PostgresStore("postgresql://nobody@127.0.0.1:1/none")
+    with pytest.raises(RuntimeError, match="wrong loop"):  # before any connection
+        await store.load("t")
