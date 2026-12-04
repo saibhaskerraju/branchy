@@ -8,8 +8,9 @@ from datetime import datetime, timezone
 from typing import Optional, Protocol, runtime_checkable
 
 
-class StoreConflict(RuntimeError):
-    """The stored tree version differs from what the caller expected."""
+# The same class as branchy.stores raises (design 0005, step 6); this module
+# is removed with the sync API.
+from .stores.base import StoreConflict  # noqa: E402
 
 
 @runtime_checkable

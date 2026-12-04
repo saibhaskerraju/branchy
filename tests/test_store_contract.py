@@ -1,0 +1,249 @@
+"""The TreeStore contract, for every store (design 0005, §8 and §9)."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import sqlite3
+
+import pytest
+
+from branchy.stores import MemoryStore, SQLiteStore, StoreConflict, TreeStore
+
+pytestmark = pytest.mark.anyio
+
+
+def node(mid, parent, kind, content, seq, routing=None):
+    return {"message_id": mid, "parent_message_id": parent, "node_type": kind,
+            "content": content, "created_seq": seq, "created_at": "",
+            "tentative": False, "routing": routing, "child_message_ids": []}
+
+
+def turn_rows(n: int, parent=None):
+    """The rows of the n-th turn (u<n>, a<n>), placed under parent."""
+    return [node(f"u{n}", parent, "user", f"question {n}", 2 * n - 1,
+                 {"action": "NEW", "n": n}),
+            node(f"a{n}", f"u{n}", "assistant", f"answer {n}", 2 * n)]
+
+
+def sticker(root, seq):
+    return {"root_id": root, "text": f"topic {root}", "last_used_seq": seq}
+
+
+async def save(store, thread, n, expected, parent=None):
+    await store.save_turn(thread, {"seq": 2 * n, "active_root_id": "u1"},
+                          turn_rows(n, parent), [sticker("u1", 2 * n)],
+                          expected_version=expected)
+
+
+@pytest.fixture(params=["sqlite", "memory"])
+async def store(request, tmp_path):
+    s = SQLiteStore(tmp_path / "s.db") if request.param == "sqlite" else MemoryStore()
+    yield s
+    await s.aclose()
+
+
+# ------------------------------------------------------------ every store
+
+async def test_is_a_tree_store(store):
+    assert isinstance(store, TreeStore)
+
+
+async def test_fresh_thread(store):
+    assert await store.load("t") is None
+    assert await store.version("t") == 0
+    assert await store.list_threads() == []
+    assert await store.global_version() == 0
+    assert await store.snapshot_all() == {"schema": 1, "trees": []}
+
+
+async def test_save_and_load(store):
+    await save(store, "t", 1, 0)
+    await save(store, "t", 2, 1, parent="a1")
+    snap = await store.load("t")
+    assert snap["thread_id"] == snap["tree_id"] == "t"
+    assert snap["version"] == 2 and snap["seq"] == 4 and snap["active_root_id"] == "u1"
+    by_id = {n["message_id"]: n for n in snap["nodes"]}
+    assert [n["message_id"] for n in snap["nodes"]] == ["u1", "a1", "u2", "a2"]
+    assert by_id["a1"]["child_message_ids"] == ["u2"]
+    assert by_id["u2"]["routing"] == {"action": "NEW", "n": 2}
+    assert snap["stickers"] == [sticker("u1", 4)]
+    assert await store.version("t") == 2
+
+
+async def test_load_returns_a_private_copy(store):
+    await save(store, "t", 1, 0)
+    snap = await store.load("t")
+    snap["nodes"].clear()
+    assert len((await store.load("t"))["nodes"]) == 2
+
+
+async def test_threads_are_separate(store):
+    await save(store, "b", 1, 0)
+    await save(store, "a", 1, 0)
+    await save(store, "a", 2, 1, parent="a1")
+    assert await store.list_threads() == ["a", "b"]
+    assert await store.global_version() == 3
+    trees = (await store.snapshot_all())["trees"]
+    assert [(t["thread_id"], t["version"]) for t in trees] == [("a", 2), ("b", 1)]
+
+
+async def test_version_conflict(store):
+    await save(store, "t", 1, 0)
+    with pytest.raises(StoreConflict):
+        await save(store, "t", 2, 0, parent="a1")
+    with pytest.raises(StoreConflict):
+        await save(store, "new", 1, 3)
+    assert await store.version("t") == 1 and await store.load("new") is None
+    await save(store, "t", 2, 1, parent="a1")  # the store is still usable
+    assert await store.version("t") == 2
+
+
+async def test_conflict_on_first_save_then_save(store):
+    """A first save that rolls back must not leave the store thinking the
+    schema exists."""
+    with pytest.raises(StoreConflict):
+        await save(store, "t", 1, 5)
+    await save(store, "t", 1, 0)
+    assert await store.version("t") == 1
+
+
+async def test_aclose_then_reuse(store):
+    await save(store, "t", 1, 0)
+    await store.aclose()
+    await store.aclose()  # twice is fine
+    if isinstance(store, SQLiteStore):  # reopens lazily
+        assert await store.version("t") == 1
+
+
+async def test_load_concurrent_with_saves_is_never_mixed(store):
+    await save(store, "t", 1, 0)
+
+    async def writer():
+        for n in range(2, 12):
+            await save(store, "t", n, n - 1, parent=f"a{n - 1}")
+            await asyncio.sleep(0)
+
+    async def reader():
+        seen = []
+        for _ in range(40):
+            snap = await store.load("t")
+            # each version v holds exactly v turns and a sticker of seq 2v
+            assert len(snap["nodes"]) == 2 * snap["version"]
+            assert snap["seq"] == 2 * snap["version"]
+            assert snap["stickers"] == [sticker("u1", 2 * snap["version"])]
+            seen.append(snap["version"])
+            await asyncio.sleep(0)
+        return seen
+
+    _, seen = await asyncio.gather(writer(), reader())
+    assert seen == sorted(seen)
+    assert len(set(seen)) > 2  # the reads did interleave with the saves
+
+
+async def test_concurrent_saves_on_different_threads(store):
+    await asyncio.gather(*(save(store, f"t{i}", 1, 0) for i in range(5)))
+    assert await store.list_threads() == [f"t{i}" for i in range(5)]
+
+
+# ------------------------------------------------------------ SQLite only
+
+class PausingStore(SQLiteStore):
+    """Holds each save open inside its transaction until released."""
+
+    def __init__(self, path):
+        super().__init__(path)
+        self.inside = asyncio.Event()
+        self.release = asyncio.Event()
+
+    async def _before_commit(self):
+        self.inside.set()
+        await self.release.wait()
+
+
+async def test_cancelled_save_rolls_back_and_store_stays_usable(tmp_path):
+    store = PausingStore(tmp_path / "s.db")
+    store.release.set()
+    await save(store, "t", 1, 0)
+    store.release.clear()
+    task = asyncio.create_task(save(store, "t", 2, 1, parent="a1"))
+    await store.inside.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert await store.version("t") == 1  # not committed
+    store.release.set()
+    await save(store, "t", 2, 1, parent="a1")  # the next save succeeds
+    assert await store.version("t") == 2
+    await store.aclose()
+
+
+async def test_reads_run_while_a_save_is_held_open(tmp_path):
+    store = PausingStore(tmp_path / "s.db")
+    store.release.set()
+    await save(store, "t", 1, 0)
+    store.release.clear()
+    store.inside.clear()
+    task = asyncio.create_task(save(store, "t", 2, 1, parent="a1"))
+    await store.inside.wait()
+    snap = await asyncio.wait_for(store.snapshot_all(), 5)  # does not wait on the save
+    assert [t["version"] for t in snap["trees"]] == [1]
+    assert await asyncio.wait_for(store.load("t"), 5) is not None
+    store.release.set()
+    await task
+    assert await store.version("t") == 2
+    await store.aclose()
+
+
+async def test_newer_schema_version_is_refused(tmp_path):
+    path = tmp_path / "s.db"
+    with sqlite3.connect(path) as conn:
+        conn.execute("PRAGMA user_version=2")
+    store = SQLiteStore(path)
+    with pytest.raises(RuntimeError, match="schema version 2"):
+        await store.load("t")
+    with pytest.raises(RuntimeError, match="schema version 2"):
+        await save(store, "t", 1, 0)
+    await store.aclose()
+
+
+async def test_first_save_sets_user_version(tmp_path):
+    path = tmp_path / "s.db"
+    store = SQLiteStore(path)
+    await save(store, "t", 1, 0)
+    await store.aclose()
+    with sqlite3.connect(path) as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 1
+
+
+async def test_reads_never_write_the_file(tmp_path):
+    """A 0.4.0 file (user_version 0) opened for reads only stays unchanged,
+    as the viewer needs on a read-only volume."""
+    from branchy.store import SQLiteStore as OldStore
+
+    path = tmp_path / "old.db"
+    old = OldStore(path)
+    old.save_turn("t", {"seq": 2, "active_root_id": "u1"}, turn_rows(1),
+                  [sticker("u1", 2)], expected_version=0)
+    old.close()
+    with sqlite3.connect(path) as conn:  # fold the WAL into the main file
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+
+    store = SQLiteStore(path)
+    snap = await store.load("t")
+    assert snap["version"] == 1 and len(snap["nodes"]) == 2
+    assert await store.list_threads() == ["t"]
+    await store.snapshot_all()
+    await store.aclose()
+    assert hashlib.sha256(path.read_bytes()).hexdigest() == digest
+    with sqlite3.connect(path) as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 0
+
+
+async def test_missing_file_is_not_created_by_reads(tmp_path):
+    path = tmp_path / "sub" / "none.db"
+    store = SQLiteStore(path)
+    assert await store.load("t") is None and await store.list_threads() == []
+    assert not path.exists()
+    await store.aclose()

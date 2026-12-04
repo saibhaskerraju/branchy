@@ -558,6 +558,19 @@ from `branchy`.
   - A file with a higher value is refused with `RuntimeError`. The message
     names the file's version and the highest version this release supports.
   - This marker is independent of the snapshot's `"schema": 1`.
+- **Details settled in Step 6.**
+  - Only the write connection sets `journal_mode=WAL` and
+    `synchronous=NORMAL`. WAL mode is stored in the file, so the read
+    connection needs neither, and reads never write.
+  - The tables are created inside the first save's transaction, so a
+    rolled-back first save leaves nothing behind. Reads on a file that does
+    not exist yet see no threads, and do not create the file.
+  - `BEGIN` is sent inside the `try`. aiosqlite runs every queued call in
+    order, even when its caller was cancelled, so the shielded `ROLLBACK`
+    also ends a transaction whose `BEGIN` was cancelled.
+  - `snapshot_all` reads every thread in one read transaction.
+  - `_before_commit()` is an empty coroutine called inside the save's
+    transaction. The tests override it to hold a save open.
 
 ### 10. `PostgresStore` (0.6.0)
 

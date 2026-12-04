@@ -98,3 +98,9 @@ def fake_llm(monkeypatch) -> FakeLLM:
     monkeypatch.setattr(litellm, "completion", fake)
     monkeypatch.setattr(litellm, "acompletion", fake.acompletion)
     return fake
+
+
+@pytest.fixture
+def anyio_backend():
+    """Async tests run on asyncio only (branchy does not support trio)."""
+    return "asyncio"
