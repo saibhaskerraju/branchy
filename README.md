@@ -86,18 +86,48 @@ BranchingChat(model="...", postgres_url="postgresql://...")   # PostgreSQL
 
 ## Viewer
 
+A live HTML view of each conversation's tree. Pick one way to serve it:
+
+**Standalone** (scripts and console apps): its own small server.
+
 ```python
-BranchingChat(..., viewer=True)          # http://127.0.0.1:8787, starts at the first await
-app.mount("/branchy", chat.viewer_app()) # or inside your ASGI app
+async with BranchingChat(model="...", viewer=True) as chat:   # starts here
+    print(chat.viewer_url)                                    # http://127.0.0.1:8787
+    ...                                                       # stops when the block ends
 ```
+
+**Inside FastAPI** (or any ASGI app): mount it where you create the chat.
+
+```python
+from contextlib import asynccontextmanager
+from fastapi import FastAPI
+from branchy import BranchingChat
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    async with BranchingChat(model="...") as chat:
+        app.mount("/branchy", chat.viewer_app())   # open http://<your app>/branchy/
+        yield
+
+app = FastAPI(lifespan=lifespan)
+```
+
+**From a shell**, reading the app's database:
 
 ```bash
-python -m branchy.viewer [--store FILE_OR_URL] [--thread ID]
+python -m branchy.viewer                                   # the app's SQLite file, run from the app's folder
+python -m branchy.viewer --store postgresql://... --thread support-42
 ```
 
-- The page polls every 2 s and reloads only when a thread's version changed.
-- On PostgreSQL, the viewer needs `viewer_threads=[...]` or `--thread`.
-- It has no authentication. `BRANCHY_VIEWER_DISABLE=1` turns it off.
+- On PostgreSQL, name the threads to show:
+  - `viewer_threads=[...]` for the standalone server;
+  - `viewer_app(threads=[...])` for the mount;
+  - `--thread` (repeatable) on the command line.
+- Under a web server (uvicorn, gunicorn, ...), `viewer=True` stays off: mount `viewer_app()` instead.
+- A busy port falls back to a free one. `chat.viewer_url` shows the real address.
+- Inside a container, pass `viewer_host="0.0.0.0"`.
+- The page refreshes every 2 s, and only reloads when the data changed.
+- The viewer has no authentication. `BRANCHY_VIEWER_DISABLE=1` turns it off everywhere.
 
 ## Limitations
 
