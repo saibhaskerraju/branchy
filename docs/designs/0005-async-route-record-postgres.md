@@ -424,8 +424,22 @@ plan_record(snapshot, turn, final_answer, *, router) -> RecordPlan
       stickers, decision).
 
 RoutePlan and RecordPlan are dataclasses. RoutePlan.turn is set only for a
-replay; RecordPlan.duplicate is set only for a duplicate.
+replay; RecordPlan.duplicate is set only for a duplicate. RecordPlan.turn is
+the Turn as it will be stored (decision as saved, answer set), which
+record() returns after the save.
 ```
+
+Details settled in Step 5:
+
+- `plan_route` and `plan_record` check both ids against the §1 pattern, and
+  raise `ValueError` when the snapshot belongs to another thread.
+- `judge` may be `None`: then no LLM check is prepared.
+- A replayed 0.4.0 node that has no routing record gets a FIRM `explicit`
+  decision (`NEW`, or `SWITCH` to its stored parent), so replay never fails
+  on old data.
+- When re-applying changes the action, the reason gains
+  `| stale: re-applied on version <n>: <old> -> <new>`.
+- `ConversationTree.from_dict` reads `thread_id`, falling back to `tree_id`.
 
 ### 7. `route()` and `record()` flow
 

@@ -26,11 +26,17 @@ class ConversationTree:
         parent_message_id: Optional[str] = None,
         tentative: bool = False,
         routing: Optional[dict] = None,
+        user_message_id: Optional[str] = None,
     ) -> str:
+        """Add a user message and its reply; return the user message id.
+        user_message_id: the id to use (a caller's id); ValueError if it
+        exists. Default: a new uuid4."""
         with self._lock:
+            if user_message_id is not None and user_message_id in self.messages:
+                raise ValueError(f"message id already exists: {user_message_id!r}")
             # Create user node
             self.seq += 1
-            user_id = str(uuid.uuid4())
+            user_id = user_message_id or str(uuid.uuid4())
             user_node = MessageNode(
                 message_id=user_id,
                 content=user,
@@ -168,6 +174,7 @@ class ConversationTree:
         return {
             "schema": 1,
             "tree_id": self.tree_id,
+            "thread_id": self.tree_id,
             "version": self.version,
             "seq": self.seq,
             "active_root_id": self.active_root_id,
@@ -179,7 +186,7 @@ class ConversationTree:
     def from_dict(cls, data: dict) -> "ConversationTree":
         if data.get("schema") != 1:
             raise ValueError(f"unsupported snapshot schema: {data.get('schema')!r}")
-        tree = cls(tree_id=data.get("tree_id", "default"))
+        tree = cls(tree_id=data.get("thread_id") or data.get("tree_id", "default"))
         tree.messages = {
             node["message_id"]: MessageNode(**node) for node in data["nodes"]
         }
