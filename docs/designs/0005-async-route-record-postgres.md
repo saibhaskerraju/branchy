@@ -603,20 +603,25 @@ no I/O.
     - It returns `None` for FIRM and explicit decisions.
     - It catches its own errors. On error it returns a request whose `error`
       field is set, so the rules' placement is kept, as today.
-  - `conclude(tree, decision, router, request, *, answer=None, error=None) -> RoutingDecision`.
-    It holds today's parse-and-apply logic and records `llm.latency_ms` or
-    `llm.error`.
+  - `conclude(tree, decision, router, request, *, answer=None, error=None, latency_ms=None) -> RoutingDecision`.
+    It holds today's parse-and-apply logic and records `llm.latency_ms` and
+    `llm.error`. `route()` passes the time of the network call as
+    `latency_ms`; without it, `conclude` uses the time since
+    `request.started_at`.
   - `ReviewRequest` is a dataclass with these fields: `messages`, `options`,
     `started_at` and `error`.
 - **`LiteLLMClient`** offers `async acomplete(messages, **overrides)` and
   `async areply(messages)`, both on `litellm.acompletion`.
 - **Timeout.** `JUDGE_TIMEOUT_S = 10.0` moves to `llm.py`.
-  - `route()` formats the error it passes to `conclude`.
+  - `route()` formats the error it passes to `conclude` with
+    `llm.describe_error(exc)`.
   - A timeout becomes `"TimeoutError: timeout after 10.0 s"`.
   - Any other exception becomes `f"{type(exc).__name__}: {exc}"`, as
     `judge.py:176` does today.
-- **`from_litellm(model, ...)`** returns a `(RoutingJudge, acomplete)` pair.
-  The pair is used by `eval/run.py`.
+- **`from_litellm(model, ..., async_=True)`** returns a
+  `(RoutingJudge, acomplete)` pair. The pair is used by `eval/run.py`. Until
+  Step 7, `async_=False` (the default) returns a judge with a sync
+  `complete`, for `review()`.
 - **Eval.** `eval/run.py --llm` calls `prepare`, an async cached completion and
   `conclude` under `asyncio.run`.
 
@@ -973,9 +978,12 @@ section (§).
     so the sync chat is unchanged. It is deleted in Step 7.
   - `from_litellm` gains a keyword, `async_=True`, which returns the
     `(judge, acomplete)` pair.
+  - `RoutingJudge(complete=None, ...)`: `complete` becomes optional; only
+    `review()` uses it. `ReviewRequest` is exported from `branchy.router`.
 - **`src/branchy/llm.py` (Modify):**
   - Add `acomplete` and `areply` (§7, system prompt first).
-  - Add `JUDGE_TIMEOUT_S = 10.0`.
+  - Add `JUDGE_TIMEOUT_S = 10.0` (moved from `chat.py`) and
+    `describe_error(exc, timeout=JUDGE_TIMEOUT_S)`.
   - `complete` and `reply` stay until Step 7.
 - **`tests/conftest.py` (Modify):** `FakeLLM` also patches
   `litellm.acompletion`, through an `async def` wrapper that shares the

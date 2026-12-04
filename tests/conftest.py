@@ -51,10 +51,13 @@ def script(router) -> Script:
 
 
 class FakeLLM:
-    """Stands in for litellm.completion: replies come from `replies` (or a
-    stub), routing reviews get `judge_answer`. Every call is recorded."""
+    """Stands in for litellm.completion and litellm.acompletion: replies come
+    from `replies` (or a stub), routing reviews get `judge_answer`. Every
+    call, sync or async, is recorded in the same lists. `delay` (seconds)
+    makes each async call sleep first, to test timeouts."""
 
     def __init__(self) -> None:
+        self.delay = 0.0
         self.replies: dict[str, str] = {}
         self.judge_answer = ""  # "" = unparseable -> the rules' decision stays
         self.reply_calls: list[list[dict]] = []
@@ -75,6 +78,13 @@ class FakeLLM:
             text = self.replies.get(user, f"(stub) {user}")
         return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=text))])
 
+    async def acompletion(self, **kwargs):
+        import asyncio
+
+        if self.delay:
+            await asyncio.sleep(self.delay)
+        return self(**kwargs)
+
     def histories(self) -> list[list[dict]]:
         """The history each reply call got (system prompt and new message removed)."""
         return [m[1:-1] for m in self.reply_calls]
@@ -86,4 +96,5 @@ def fake_llm(monkeypatch) -> FakeLLM:
 
     fake = FakeLLM()
     monkeypatch.setattr(litellm, "completion", fake)
+    monkeypatch.setattr(litellm, "acompletion", fake.acompletion)
     return fake

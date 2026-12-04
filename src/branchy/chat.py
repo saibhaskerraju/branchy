@@ -6,7 +6,7 @@ import sys
 from pathlib import Path
 from typing import Literal, Optional, Union
 
-from .llm import LiteLLMClient
+from .llm import JUDGE_TIMEOUT_S, LiteLLMClient
 from . import display
 from .store import SQLiteStore, StoreConflict, TreeStore
 
@@ -20,7 +20,6 @@ from .router.judge import RoutingJudge
 from .tree import ConversationTree
 
 
-JUDGE_TIMEOUT_S = 10.0  # a slower review keeps the rules' decision
 
 
 class BranchingChat:

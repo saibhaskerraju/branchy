@@ -1,5 +1,5 @@
 from .embed import RouterData, StaticEmbedder, load_router_data
-from .judge import RoutingJudge  # used by BranchingChat and eval
+from .judge import ReviewRequest, RoutingJudge  # used by BranchingChat and eval
 from .router import (
     CandidateScore,
     GateCheck,
@@ -19,6 +19,7 @@ __all__ = [
     "LLMReview",
     "RouterConfig",
     "RouterData",
+    "ReviewRequest",
     "RouterState",
     "RoutingDecision",
     "RoutingJudge",
