@@ -223,6 +223,25 @@ class SQLiteStore:
             return int(row[0])
         return await self._read(fetch) or 0
 
+    async def fingerprint(self, thread_ids: Optional[list[str]] = None) -> str:
+        """A label of the stored state, the same from every process: thread
+        count, summed versions and the latest save time, over thread_ids (or
+        every thread). It changes on every save, and after a database reset
+        even if the versions sum to the same number. The viewer's ETag."""
+        where, args = "", ()
+        if thread_ids is not None:
+            if not thread_ids:
+                return "0-0-"
+            where = f" WHERE tree_id IN ({','.join('?' * len(thread_ids))})"
+            args = tuple(thread_ids)
+
+        async def fetch(conn):
+            row = await (await conn.execute(
+                "SELECT COUNT(*), COALESCE(SUM(version),0), COALESCE(MAX(updated_at),'')"
+                f" FROM trees{where}", args)).fetchone()
+            return f"{row[0]}-{row[1]}-{row[2]}"
+        return await self._read(fetch) or "0-0-"
+
     async def list_threads(self) -> list[str]:
         async def fetch(conn):
             rows = await conn.execute_fetchall(

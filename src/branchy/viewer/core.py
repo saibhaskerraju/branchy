@@ -1,8 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
-import uuid
 from typing import Awaitable, Callable, Optional
 from urllib.parse import parse_qs
 
@@ -23,6 +23,11 @@ def _normalise(snapshot: dict) -> dict:
         tree["thread_id"] = tree["tree_id"] = tid
         out.append(tree)
     return {"schema": 1, "trees": out}
+
+
+def _etag(data: bytes) -> str:
+    """A quoted ETag from bytes: the same in every process."""
+    return '"' + hashlib.sha256(data).hexdigest()[:24] + '"'
 
 
 def _subtree(nodes: dict, node_id: str) -> dict:
@@ -121,18 +126,19 @@ class ViewerCore:
         self,
         snapshot_provider: Provider,
         refresh_seconds: int = 2,
-        version_provider: Optional[Callable[[], Awaitable[int]]] = None,
+        version_provider: Optional[Callable[[], Awaitable[object]]] = None,
         thread_provider: Optional[Callable[[str], Awaitable[Optional[dict]]]] = None,
     ) -> None:
-        """version_provider: a cheap read of the summed thread versions (the
-        same number the ETag is built from). With it, an unchanged snapshot is
-        answered with 304 without loading anything.
+        """version_provider: a cheap read that changes whenever the shown
+        threads change (the stores' fingerprint()). The ETag is a hash of it,
+        so every app instance gives the same ETag for the same data, and an
+        unchanged snapshot is answered with 304 without loading anything.
+        Without it, the ETag is a hash of the response body.
         thread_provider: loads one thread for /api/node; without it, the node
         is looked up in the full snapshot."""
         self.snapshot_provider = snapshot_provider
         self.version_provider = version_provider
         self.thread_provider = thread_provider
-        self._instance = uuid.uuid4().hex[:12]
         self.page = HTML.replace(_REFRESH_PLACEHOLDER, str(refresh_seconds)).encode()
 
     async def handle(
@@ -156,17 +162,18 @@ class ViewerCore:
                  "cache-control": "no-store"},
                 self.page, head)
         if path in ("/api/tree", "/api/trees"):
-            if if_none_match and self.version_provider is not None:
-                # check before loading: the poll is almost always "no change"
-                etag = f'"{self._instance}-{await self.version_provider()}"'
+            etag = None
+            if self.version_provider is not None:
+                # read before the snapshot: if a save lands in between, the
+                # snapshot is newer than the ETag and the next poll reloads.
+                # Checked before loading: the poll is almost always "no change".
+                etag = _etag(str(await self.version_provider()).encode())
                 if if_none_match == etag:
                     return 304, {"cache-control": "no-store", "etag": etag}, b""
             raw = await self.snapshot_provider()
             snapshot, body = await loop.run_in_executor(None, _encode_snapshot, raw)
-            # instance token: versions restart at 0 when the process restarts
-            # (or the database is reset), so a bare version could falsely
-            # match an old tab's ETag and leave it stale with a 304.
-            etag = f'"{self._instance}-{sum(t.get("version", 0) for t in snapshot["trees"])}"'
+            if etag is None:
+                etag = await loop.run_in_executor(None, _etag, body)
             headers = {"content-type": "application/json",
                        "cache-control": "no-store", "etag": etag}
             if if_none_match == etag:

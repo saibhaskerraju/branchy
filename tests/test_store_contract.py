@@ -258,6 +258,38 @@ async def test_missing_file_is_not_created_by_reads(tmp_path):
     await store.aclose()
 
 
+async def test_fingerprint_changes_on_each_save_and_respects_the_filter(store):
+    empty = await store.fingerprint()
+    assert empty == await store.fingerprint(["t"]) == "0-0-"
+    await save(store, "t", 1, 0)
+    first = await store.fingerprint()
+    assert first != empty and first == await store.fingerprint()  # stable
+    only_t = await store.fingerprint(["t"])
+    await save(store, "other", 1, 0)
+    assert await store.fingerprint() != first          # any thread changed
+    assert await store.fingerprint(["t"]) == only_t   # "t" did not
+    await save(store, "t", 2, 1, parent="a1")
+    assert await store.fingerprint(["t"]) != only_t
+    assert await store.fingerprint([]) == "0-0-"
+
+
+async def test_fingerprint_differs_after_a_reset_with_the_same_versions(
+        store, request, tmp_path):
+    """The case the old per-process token covered: a reset database whose
+    versions sum to the same number still gives another fingerprint."""
+    await save(store, "t", 1, 0)
+    before = await store.fingerprint()
+    await asyncio.sleep(0.01)  # a later save time
+    reset_dir = tmp_path / "reset"
+    reset_dir.mkdir()
+    fresh, cleanup = await open_test_store(request.node.callspec.params["store"], reset_dir)
+    try:
+        await save(fresh, "t", 1, 0)  # same thread, same version, new database
+        assert await fresh.fingerprint() != before
+    finally:
+        await cleanup()
+
+
 # ------------------------------------------------------------ Postgres only
 
 needs_pg = pytest.mark.skipif(not PG_DSN, reason="set BRANCHY_TEST_POSTGRES_DSN")

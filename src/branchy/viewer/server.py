@@ -59,7 +59,7 @@ class TreeViewer:
         host: str = "127.0.0.1",
         port: int = 8787,
         refresh_seconds: int = 2,
-        version_provider: Optional[Callable[[], Awaitable[int]]] = None,
+        version_provider: Optional[Callable[[], Awaitable[object]]] = None,
         thread_provider: Optional[Callable[[str], Awaitable[Optional[dict]]]] = None,
     ) -> None:
         self.host = host

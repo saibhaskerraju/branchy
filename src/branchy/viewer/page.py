@@ -86,7 +86,7 @@ HTML = r"""<!DOCTYPE html>
   var inline = document.getElementById("snapshot");
   var staticMode = !!inline;
   var state = { collapsed: new Set(), selected: null, selThread: null, snap: null,
-                etag: null };
+                etag: null, inflight: false };
   var refreshMs = parseInt(document.body.getAttribute("data-refresh") || "0", 10) * 1000;
 
   if (staticMode) {
@@ -104,12 +104,18 @@ HTML = r"""<!DOCTYPE html>
       cb(JSON.parse(inline.textContent), null);
       return;
     }
+    // one request at a time: a slow reply must not stack up polls
+    if (state.inflight) return;
+    state.inflight = true;
     var opts = state.etag ? { headers: { "If-None-Match": state.etag } } : {};
     fetch("api/tree", opts).then(function (r) {
       if (r.status === 304) { cb(null, state.etag); return null; }
+      if (!r.ok) return null;  // keep the current tree; the next poll retries
       state.etag = r.headers.get("ETag");
       return r.json();
-    }).then(function (snap) { if (snap) cb(snap, state.etag); });
+    }).then(function (snap) { if (snap) cb(snap, state.etag); })
+      .catch(function () { /* network error: the next poll retries */ })
+      .then(function () { state.inflight = false; });
   }
 
   function allTrees(snap) {

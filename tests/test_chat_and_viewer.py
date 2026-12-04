@@ -234,7 +234,7 @@ async def test_viewer_skips_snapshot_when_version_unchanged(tmp_path, fake_llm):
             loads.append(1)
             return await chat.store.snapshot_all()
 
-        core = ViewerCore(counting, version_provider=chat.store.global_version)
+        core = ViewerCore(counting, version_provider=chat.store.fingerprint)
         status, headers, _ = await core.handle("GET", "/api/tree")
         assert status == 200 and len(loads) == 1
         etag = headers["etag"]
@@ -244,6 +244,24 @@ async def test_viewer_skips_snapshot_when_version_unchanged(tmp_path, fake_llm):
         await chat.add_message("Give me a vegan pasta sauce recipe")
         status, headers3, _ = await core.handle("GET", "/api/tree", etag)
         assert status == 200 and len(loads) == 2 and headers3["etag"] != etag
+
+
+@anyio
+async def test_etag_is_the_same_on_every_app_instance(fake_llm):
+    """Two viewers over one database (two app instances behind a load
+    balancer) give the same ETag, so a poll that lands on the other instance
+    still gets 304 instead of the whole tree."""
+    async with BranchingChat(model=MODEL) as a, BranchingChat(model=MODEL) as b:
+        await a.add_message("How do I deploy a Flask app with Docker?", "docker")
+        _, headers_a, _ = await asgi_get(a.viewer_app(), "/api/tree")
+        status, headers_b, body = await asgi_get(
+            b.viewer_app(), "/api/tree", headers=[("if-none-match", headers_a["etag"])])
+        assert status == 304 and body == b"" and headers_b["etag"] == headers_a["etag"]
+        # without a version source the ETag hashes the body: also the same
+        one = ViewerCore(a.store.snapshot_all)
+        two = ViewerCore(b.store.snapshot_all)
+        assert (await one.handle("GET", "/api/tree"))[1]["etag"] == \
+            (await two.handle("GET", "/api/tree"))[1]["etag"]
 
 
 @anyio

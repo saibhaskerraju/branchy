@@ -8,7 +8,7 @@ from .core import ViewerCore
 def asgi_app(
     snapshot_provider: Callable[[], Awaitable[dict]],
     refresh_seconds: int = 2,
-    version_provider: Optional[Callable[[], Awaitable[int]]] = None,
+    version_provider: Optional[Callable[[], Awaitable[object]]] = None,
     thread_provider: Optional[Callable[[str], Awaitable[Optional[dict]]]] = None,
 ):
     """Pure ASGI 3 app serving the viewer (no framework imports). The

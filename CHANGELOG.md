@@ -42,6 +42,11 @@ Nothing from 0.5.0 changes or is removed.
   viewer command exits with a usage error, so the viewer never loads every
   conversation of a shared database.
 - `python -m branchy.viewer` prints the store with its password hidden.
+- The viewer's ETag comes from the database (thread count, summed versions
+  and latest save time), so every app instance gives the same ETag and a poll
+  that lands on another instance behind a load balancer still gets
+  `304 Not Modified`. The page sends one poll at a time and keeps the current
+  tree when a request fails.
 
 ## [0.5.0] - 2026-12-04
 

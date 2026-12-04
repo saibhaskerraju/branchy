@@ -121,6 +121,11 @@ class PostgresStore:
             "version": q("SELECT version FROM {s}.trees WHERE tree_id=%s"),
             "global": q("SELECT COALESCE(SUM(version), 0) FROM {s}.trees"),
             "list": q("SELECT tree_id FROM {s}.trees ORDER BY tree_id"),
+            "fingerprint": q("SELECT COUNT(*), COALESCE(SUM(version), 0),"
+                             " COALESCE(MAX(updated_at)::text, '') FROM {s}.trees"),
+            "fingerprint_some": q("SELECT COUNT(*), COALESCE(SUM(version), 0),"
+                                  " COALESCE(MAX(updated_at)::text, '') FROM {s}.trees"
+                                  " WHERE tree_id = ANY(%s)"),
             "insert_tree": q("INSERT INTO {s}.trees(tree_id, seq, version, active_root_id,"
                              " updated_at) VALUES(%s, 0, 0, NULL, now())"
                              " ON CONFLICT (tree_id) DO NOTHING"),
@@ -214,6 +219,19 @@ class PostgresStore:
         async def fetch(conn):
             row = await (await conn.execute(self._q["global"])).fetchone()
             return int(row[0])
+        return await self._read(fetch)
+
+    async def fingerprint(self, thread_ids: Optional[list[str]] = None) -> str:
+        """Thread count, summed versions and the latest save time, over
+        thread_ids (or every thread): the same from every app instance (see
+        SQLiteStore.fingerprint)."""
+        async def fetch(conn):
+            if thread_ids is None:
+                cur = await conn.execute(self._q["fingerprint"])
+            else:
+                cur = await conn.execute(self._q["fingerprint_some"], (list(thread_ids),))
+            row = await cur.fetchone()
+            return f"{row[0]}-{row[1]}-{row[2]}"
         return await self._read(fetch)
 
     async def list_threads(self) -> list[str]:

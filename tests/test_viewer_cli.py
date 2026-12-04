@@ -106,7 +106,7 @@ async def test_thread_filter_limits_what_the_viewer_reads(tmp_path, fake_llm):
         ["--store", str(path), "--thread", "a"], {})
     try:
         assert [t["thread_id"] for t in (await snapshot())["trees"]] == ["a"]
-        assert await version() == await store.version("a")
+        assert await version() == await store.fingerprint(["a"])
         assert await load_thread("b") is None and await load_thread("a") is not None
     finally:
         await store.aclose()

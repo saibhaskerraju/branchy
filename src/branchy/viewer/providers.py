@@ -16,16 +16,16 @@ def store_providers(store, threads: Optional[list[str]], *, hint: str):
         raise ValueError(
             f"the viewer on {type(store).__name__} needs a thread filter: {hint}")
     if threads is None:
-        return store.snapshot_all, store.global_version, store.load
+        return store.snapshot_all, store.fingerprint, store.load
     allowed = set(threads)
 
     async def snapshot() -> dict:
         snaps = [await store.load(t) for t in threads]
         return {"schema": 1, "trees": [s for s in snaps if s is not None]}
 
-    async def version() -> int:
+    async def version() -> str:
         # only the listed threads, so unrelated writes do not refresh the page
-        return sum([await store.version(t) for t in threads])
+        return await store.fingerprint(threads)
 
     async def load_thread(thread_id: str) -> Optional[dict]:
         return await store.load(thread_id) if thread_id in allowed else None
