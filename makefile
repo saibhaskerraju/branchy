@@ -1,6 +1,10 @@
-.PHONY: print activate test eval eval-llm check topiocqa
+.PHONY: print activate test test-postgres test-no-postgres eval eval-llm check topiocqa
 
 PY = /workspace/.venv/bin/python
+
+# the Postgres service in compose.yml; the dev container already sets this,
+# and a value from the environment wins
+BRANCHY_TEST_POSTGRES_DSN ?= postgresql://branchy:branchy@postgres:5432/branchy_test
 
 # default target: run by the dev container on start
 print:
@@ -9,9 +13,18 @@ print:
 activate:
 	@. /workspace/.venv/bin/activate
 
-# unit tests (offline: the LLM is replaced by a fake)
+# unit tests on every store, Postgres included (the LLM is replaced by a
+# fake). Stops at once if the Postgres service cannot be reached.
 test:
-	$(PY) -m pytest -q
+	BRANCHY_TEST_POSTGRES_DSN=$(BRANCHY_TEST_POSTGRES_DSN) $(PY) -m pytest -q
+
+# only the PostgresStore tests (contract, route/record, two processes)
+test-postgres:
+	BRANCHY_TEST_POSTGRES_DSN=$(BRANCHY_TEST_POSTGRES_DSN) $(PY) -m pytest -q -k "postgres or two_process"
+
+# unit tests without Postgres (its tests are skipped)
+test-no-postgres:
+	env -u BRANCHY_TEST_POSTGRES_DSN $(PY) -m pytest -q
 
 # routing accuracy on every eval set, one table (offline, rules only);
 # fails if the bundled sets' counts differ from eval/baseline.json

@@ -115,6 +115,22 @@ PG_DSN = os.environ.get("BRANCHY_TEST_POSTGRES_DSN")
 STORE_KINDS = ["memory", "sqlite"] + (["postgres"] if PG_DSN else [])
 
 
+def pytest_sessionstart(session):
+    """With BRANCHY_TEST_POSTGRES_DSN set, stop at once when Postgres is not
+    reachable, instead of every Postgres test waiting 30 s for the pool."""
+    if not PG_DSN:
+        return
+    import psycopg
+
+    try:
+        psycopg.connect(PG_DSN, connect_timeout=5).close()
+    except Exception as exc:
+        pytest.exit(f"BRANCHY_TEST_POSTGRES_DSN is set but Postgres is not reachable "
+                    f"({exc.__class__.__name__}: {str(exc).strip()}). Start it "
+                    "(docker compose up -d postgres) or unset the variable "
+                    "(make test-no-postgres).", returncode=1)
+
+
 def fresh_pg_schema() -> str:
     return "t_" + uuid.uuid4().hex[:16]
 

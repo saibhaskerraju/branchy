@@ -507,6 +507,20 @@ does the same with your own model call.
 The repository includes a dev container. If you use Claude Code, it also
 installs `arxiv-mcp-server`, which `.mcp.json` registers as an MCP server.
 
+`compose.yml` starts a `postgres` service (Postgres 16, a throwaway test
+database) next to the dev container and sets `BRANCHY_TEST_POSTGRES_DSN` to
+it, so the tests run on every store, Postgres included:
+
+```bash
+make test               # every test, Postgres included
+make test-postgres      # only the PostgresStore tests
+make test-no-postgres   # skip the Postgres tests
+make check              # make test, then the routing accuracy table
+```
+
+When the variable is set but Postgres is not reachable, the tests stop at once
+and say so (start it with `docker compose up -d postgres`).
+
 See [`eval/README.md`](https://github.com/saibhaskerraju/branchy/blob/master/eval/README.md)
 for the evaluation method and metrics, and
 [`CHANGELOG.md`](https://github.com/saibhaskerraju/branchy/blob/master/CHANGELOG.md)
