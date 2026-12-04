@@ -13,9 +13,10 @@ activate:
 test:
 	$(PY) -m pytest -q
 
-# routing accuracy on every eval set, one table (offline, rules only)
+# routing accuracy on every eval set, one table (offline, rules only);
+# fails if the bundled sets' counts differ from eval/baseline.json
 eval:
-	$(PY) eval/summary.py
+	$(PY) eval/summary.py --check-baseline eval/baseline.json
 
 # the same, with the LLM review of TENTATIVE placements (needs LLM_MODEL, LLM_API_KEY).
 # Answers are cached in eval/llm_cache/; TopiOCQA answers end up there too, so

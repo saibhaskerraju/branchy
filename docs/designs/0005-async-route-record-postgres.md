@@ -520,7 +520,11 @@ from `branchy`.
   WAL mode lets reads run while a write is in progress. So a viewer refresh
   never waits on a save, and a save never waits on a viewer refresh.
 - **Transactions.**
-  - `load` runs inside `BEGIN … COMMIT` on the read connection.
+  - `load` runs inside `BEGIN … COMMIT` on the read connection. It fetches
+    the rows, and then builds the snapshot dict, including `json.loads` of
+    each `routing` column, through `loop.run_in_executor`. At 500 messages
+    that parse takes about 8 ms (Performance NFR). `PostgresStore` does the
+    same.
   - `save_turn` runs inside `BEGIN IMMEDIATE`, then the version check, the
     inserts, the sticker rewrite and the version bump.
   - `COMMIT`, and the `ROLLBACK` on any `BaseException` (including
@@ -826,9 +830,24 @@ and in the review reports.
     conversations (up to 120 messages), with a tree kept in memory. Without a
     cache, each call also parses the thread. Each `record()` also rebuilds the
     stickers.
-  - **Measured before 0.5.0 is built.** Step 1 adds `tools/bench_calls.py`.
-    It times load + parse + route, and load + parse + plan_record, at 50, 120
-    and 500 messages. The numbers go into this section.
+  - **Measured on 0.4.0 code (Step 1, `tools/bench_calls.py`).** Setup: one
+    thread, 4 vCPUs (x86_64). Each figure is wall-clock ms, median / p95.
+    "Route call" is the JSON parse of the snapshot, then `from_dict`, then
+    `route`. "Record call" is the JSON parse, then `from_dict`, then adding the
+    turn and `refresh_stickers` on a fresh tree.
+
+    | Messages | JSON parse | `from_dict` | route | Route call | Record call | 0.4.0 route (tree in memory) |
+    |---|---|---|---|---|---|---|
+    | 50 | 0.3 / 0.4 | 0.1 / 0.1 | 5.5 / 5.9 | 6.8 / 10.2 | 1.6 / 2.3 | 6.2 / 7.8 |
+    | 120 | 1.2 / 1.6 | 0.2 / 0.3 | 6.7 / 7.1 | 8.4 / 9.3 | 5.9 / 6.0 | 6.8 / 7.1 |
+    | 500 | 8.2 / 10.8 | 1.2 / 1.3 | 13.3 / 13.8 | 25.2 / 50.3 | 23.0 / 29.1 | 14.3 / 20.6 |
+
+    At 500 messages the median per call is about half the cache trigger
+    below. The p95 of a route call is at the trigger. Parsing the JSON is
+    the largest added cost: it parses every node's stored routing record.
+    The store therefore builds the snapshot dict, including `json.loads` of
+    the `routing` column, in the executor and not on the event loop (§9).
+    Re-measure on 0.5.0.
   - **Trigger to revisit a cache:** more than 50 ms of CPU per call at 500
     messages, as measured by `tools/bench_calls.py` on 0.5.0.
   - The LLM check typically takes about 1 s, and at most 10 s. It runs only on

@@ -12,6 +12,22 @@ answer in `llm_cache/<model>.json`: reruns are offline and reproducible. Delete
 the file to ask the model again. `--llm-kinds band,reference` limits which
 TENTATIVE kinds are reviewed.
 
+## Accuracy baseline (gate)
+
+```bash
+python eval/summary.py --check-baseline eval/baseline.json   # exit 1 on any change
+python eval/summary.py --write-baseline eval/baseline.json   # record new counts
+```
+
+`baseline.json` holds the rules-only counts for each bundled set
+(`exact`, `loss`, `tent`; see "Method and metrics"). CI and `make eval` run the
+check, so a refactor that changes any placement fails. The TopiOCQA sets are
+not in the baseline, because they are git-ignored.
+
+When a routing change is intended, run `--write-baseline` and commit the new
+file in the same commit as the change, saying why the counts moved. The
+baseline flags cannot be combined with `--llm`.
+
 ## Scenario files
 
 | File | Source |
