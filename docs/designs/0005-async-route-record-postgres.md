@@ -7,9 +7,9 @@
 - Builds on: [ADR 0001](../../decisions/0001-message-tree-and-placement.md),
   [ADR 0002](../../decisions/0002-routing-algorithm.md),
   [ADR 0004](../../decisions/0004-llm-review-of-tentative-decisions.md)
-- Inputs: [`concepts_brief.md`](../../concepts_brief.md) (brainstorm) and
-  [`consolidated_review_report.md`](../../consolidated_review_report.md)
-  (review of revision 1)
+- Inputs: a brainstorm brief and a review of revision 1. Both were removed
+  once this design and ADR 0005 recorded what was accepted from them; they
+  remain in git history (commits `fd12819` and `f711db7`).
 
 Revision 2 applies the author's decisions after review:
 
@@ -768,8 +768,7 @@ Message content is never logged.
 
 ## Alternatives Considered
 
-The author's reasons are recorded in [`concepts_brief.md`](../../concepts_brief.md)
-and in the review reports.
+Each alternative below gives the author's reason for rejecting or deferring it.
 
 ### A. Keep a sync API next to the async one
 
