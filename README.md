@@ -27,11 +27,12 @@ topic) and sends the LLM only that branch's history.
 
 ```bash
 pip install branchy-chat
+pip install "branchy-chat[postgres]"   # to store conversations in PostgreSQL
 ```
 
 The package is installed as `branchy-chat` and imported as `branchy`. It needs
 Python 3.12 or later. Dependencies: `pydantic`, `litellm`, `tokenizers`,
-`aiosqlite`. The
+`aiosqlite`; the `postgres` extra adds `psycopg` and `psycopg-pool`. The
 router's embedding model and data are bundled (about 9 MB), so routing needs
 no downloads and no network access.
 
@@ -316,12 +317,22 @@ off everywhere. The page escapes every id and text it shows.
 await chat.export_viewer_html("tree.html")   # one thread, as one self-contained HTML file
 ```
 
-To view a database from outside the app (for example, a Docker volume), read
-only:
+To view a store from outside the app (for example, a SQLite file on a Docker
+volume, or the app's Postgres database), run the viewer on its own. It only
+reads conversations:
 
 ```bash
-python -m branchy.viewer --db /path/to/branchy.sqlite3 --port 8787
+python -m branchy.viewer --store /path/to/branchy.sqlite3 --port 8787
+python -m branchy.viewer --store postgresql://user:pass@host/app --thread support-42
 ```
+
+- `--store` takes a SQLite path, `sqlite:///path` or a `postgresql://` URL.
+  Without it the viewer uses `--db` (the 0.5.0 name, still accepted), then the
+  environment variable `BRANCHY_STORE`.
+- `--thread ID` (repeatable) shows only those threads. It is required for
+  Postgres, so the viewer never loads every conversation in a shared database.
+- `--host`, `--port` and `--refresh` work as in the table above.
+- The start-up line prints the store with its password hidden.
 
 ## Storage
 
@@ -330,14 +341,18 @@ mode, through `aiosqlite`).
 
 ```python
 BranchingChat(model="...", store="path/to/chat.sqlite3", thread_id="support")
+BranchingChat(model="...", store="postgresql://user:pass@host/app")  # needs [postgres]
 BranchingChat(model="...", store=None)            # in memory only (MemoryStore)
 BranchingChat(model="...", store=SQLiteStore(p))  # a store you open and close yourself
 ```
 
 `thread_id=` in the constructor is only the default for calls that pass none.
+A `store=` string with `://` goes through `open_store(url)`: `sqlite:///path`
+or a plain path opens `SQLiteStore`, `postgresql://` (or `postgres://`) opens
+`PostgresStore`.
 
 branchy keeps no conversation in memory: every call loads the thread from the
-store, so several processes can share one database file.
+store, so several processes can share one database.
 
 - Each turn is saved in one transaction that checks the thread's version.
 - If another turn was saved first, `record()` reloads and re-applies the same
@@ -347,6 +362,51 @@ store, so several processes can share one database file.
   (`memo_size=10_000` messages). Losing it never changes a result.
 
 Database files from 0.4.0 open unchanged.
+
+### SQLite or Postgres
+
+| | SQLite (default) | Postgres |
+|---|---|---|
+| Install | included | `branchy-chat[postgres]` |
+| Processes | several on one machine, sharing one file | any number, on any machines |
+| Writers | one at a time for the whole file | one at a time per thread; different threads never wait |
+| Viewer | can show every thread | needs a thread filter (`viewer_threads=`, `viewer_app(threads=)`, `--thread`) |
+| Use it for | scripts, notebooks, one server | several app instances behind a load balancer |
+
+### Postgres setup
+
+```python
+from branchy import BranchingChat
+from branchy.stores import PostgresStore
+
+# a connection string: branchy opens a pool and closes it in aclose()
+chat = BranchingChat(model="...", store="postgresql://user:pass@host/app")
+
+# or your own store: another schema, pool sizes, or a pool you already have
+store = PostgresStore("postgresql://user:pass@host/app", schema="branchy",
+                      min_size=1, max_size=10)
+store = PostgresStore(pool=my_async_connection_pool)  # branchy never closes your pool
+chat = BranchingChat(model="...", store=store)
+```
+
+- **Tables.** By default branchy creates its tables in the schema `branchy` on
+  first use. Instances starting together are safe: the creation runs under an
+  advisory lock. The schema version is stored in a `meta` table, and a
+  database written by a newer branchy is refused.
+- **An app role that may not create tables.** Create them once with an admin
+  role, then pass `create_schema=False`. branchy then checks that the tables
+  exist and raises an error naming `--create-schema` if they do not.
+
+  ```bash
+  python -m branchy.stores.postgres --create-schema postgresql://admin@host/app [--schema branchy]
+  ```
+
+- **Isolation.** Each load is one `REPEATABLE READ READ ONLY` transaction; a
+  save locks the thread's row, so `record()` on one thread waits for the save
+  before it and then re-applies its placement.
+- **The viewer command** reads `BRANCHY_STORE` when `--store` is not given, so
+  a container can set it once (see
+  [Static export and external viewing](#static-export-and-external-viewing)).
 
 ## Limitations
 
@@ -379,7 +439,8 @@ Database files from 0.4.0 open unchanged.
 
 - `BranchingChat(*, model, api_key=None, api_base=None, router_config=None, system_prompt=None, store="default", thread_id="default", memo_size=10_000, viewer=False, viewer_policy="auto", viewer_threads=None, viewer_host="127.0.0.1", viewer_port=8787, viewer_refresh_seconds=2)`: use it as `async with`, or call `await chat.aclose()`.
   - `model` is required: any [litellm](https://docs.litellm.ai/docs/providers) model string. It writes the replies in `add_message()` and checks TENTATIVE placements.
-  - `store`: `"default"` (`.branchy/branchy.sqlite3`), a file path, any async `TreeStore`, or `None` (memory only). `aclose()` closes only a store that branchy opened.
+  - `store`: `"default"` (`.branchy/branchy.sqlite3`), a file path, a URL (`sqlite:///path`, `postgresql://...`), any async `TreeStore`, or `None` (memory only). `aclose()` closes only a store that branchy opened.
+  - `viewer=True` on a `PostgresStore` needs `viewer_threads=`; without it the constructor raises `ValueError`.
   - `await route(prompt, *, thread_id=None, message_id=None, reply_to=None, new_topic=False) -> Turn`: places the message; writes nothing.
   - `await record(turn, final_answer) -> Turn`: saves the turn; returns it as stored.
   - `await add_message(prompt, assistant_message=None, *, thread_id=None, message_id=None, reply_to=None, new_topic=False) -> Turn`: `route()`, the reply (yours, or the model's), then `record()`. The reply is `turn.answer`.
@@ -393,7 +454,9 @@ Database files from 0.4.0 open unchanged.
 - `MessageNode` (`from branchy.models import MessageNode`): `message_id`, `content`, `node_type` (`"user"` or `"assistant"`), `parent_message_id`, `child_message_ids`, `created_seq`, `created_at`, `tentative`, `routing` (the placement, as a dict, on user messages).
 - `ThreadRouter(config=RouterConfig(), memo_size=10_000)`: `.route(tree, message, *, reply_to=None, new_topic=False) -> RoutingDecision`. Rules only; synchronous; never calls an LLM.
 - `RouterConfig`: every routing threshold (see [ADR 0002](decisions/0002-routing-algorithm.md)).
-- Stores (`branchy.stores`, also exported from `branchy`): the async `TreeStore` protocol (`load`, `version`, `save_turn`, `list_threads`, `snapshot_all`, `global_version`, `aclose`), `SQLiteStore(path=".branchy/branchy.sqlite3")`, `MemoryStore()`, `StoreConflict`.
+- Stores (`branchy.stores`, also exported from `branchy`): the async `TreeStore` protocol (`load`, `version`, `save_turn`, `list_threads`, `snapshot_all`, `global_version`, `aclose`), `SQLiteStore(path=".branchy/branchy.sqlite3")`, `MemoryStore()`, `StoreConflict`, and `open_store(url)` (a path or URL to an unopened store).
+  - `branchy.stores.PostgresStore(conninfo=None, *, pool=None, schema="branchy", min_size=1, max_size=10, create_schema=True)` (needs `branchy-chat[postgres]`): pass exactly one of `conninfo` and `pool`. `await create_schema()` creates the tables now. `python -m branchy.stores.postgres --create-schema URL [--schema S]` does the same from a shell.
+- Viewer command: `python -m branchy.viewer [--store PATH_OR_URL | --db PATH] [--thread ID ...] [--host H] [--port P] [--refresh S]`; the store defaults to `$BRANCHY_STORE`.
 - Viewer, over async providers:
   - `asgi_app(snapshot_provider, refresh_seconds=2, version_provider=None, thread_provider=None)`.
   - `TreeViewer(snapshot_provider, host="127.0.0.1", port=8787, refresh_seconds=2, version_provider=None, thread_provider=None)`: `await start()`, `await serve_forever()`, `await stop()`, `url`.
@@ -421,6 +484,7 @@ git clone https://github.com/saibhaskerraju/branchy.git
 cd branchy
 uv sync                              # installs the package and pytest
 uv run pytest                        # tests (offline: the LLM is replaced by a fake)
+BRANCHY_TEST_POSTGRES_DSN=postgresql://user:pass@localhost/test uv run pytest   # also on Postgres (CI runs this)
 python eval/summary.py --check-baseline eval/baseline.json   # routing must match the recorded counts (CI runs this)
 python eval/run.py --verbose         # routing accuracy on labelled conversations
 python eval/run.py --llm             # the same, with the LLM check (needs LLM_MODEL, LLM_API_KEY)

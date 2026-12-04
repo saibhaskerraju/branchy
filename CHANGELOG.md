@@ -7,6 +7,44 @@ minor versions may contain breaking changes.
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-04
+
+Conversations can now be stored in PostgreSQL, so several app instances on
+different machines can share them
+([design 0005](docs/designs/0005-async-route-record-postgres.md), §10).
+Nothing from 0.5.0 changes or is removed.
+
+### Added
+
+- `PostgresStore` in `branchy.stores`, with the new extra
+  `pip install "branchy-chat[postgres]"` (psycopg 3 and psycopg-pool).
+  - Pass a connection string or your own `AsyncConnectionPool`; branchy closes
+    only a pool it opened.
+  - Its tables live in one schema (`branchy` by default) and are created on
+    first use, safely when several instances start together. A database
+    written by a newer branchy is refused.
+  - `create_schema=False` with
+    `python -m branchy.stores.postgres --create-schema URL` for an app role
+    that may not create tables.
+  - Saves lock only the thread being written: turns on different threads
+    never wait for each other, and a turn that lost a race is re-applied by
+    `record()` as with SQLite.
+- `open_store(url)`: `postgresql://` gives `PostgresStore`, `sqlite:///path`
+  or a plain path gives `SQLiteStore`. `BranchingChat(store="postgresql://...")`
+  uses it.
+- The viewer command takes `--store PATH_OR_URL` (`--db` stays as an alias and
+  is no longer required), reads `BRANCHY_STORE` when neither is given, and
+  `--thread ID` (repeatable) to show only some threads.
+
+### Changed
+
+- The viewer on a `PostgresStore` needs a thread filter: `viewer_threads=`,
+  `viewer_app(threads=...)` or `--thread`. Without one,
+  `BranchingChat(viewer=True)` and `viewer_app()` raise `ValueError` and the
+  viewer command exits with a usage error, so the viewer never loads every
+  conversation of a shared database.
+- `python -m branchy.viewer` prints the store with its password hidden.
+
 ## [0.5.0] - 2026-12-04
 
 The API is now async only and split into `route()` and `record()`, so any

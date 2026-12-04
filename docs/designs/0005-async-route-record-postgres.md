@@ -1390,6 +1390,20 @@ This one step replaces the sync code and deletes it. It ends with
   section, set the version to 0.6.0, and run `uv lock`.
 - **Publish:** run the "Create Release Tag" workflow with `version=0.6.0`, as
   in Step 9.
+- **Settled while implementing Step 12:**
+  - **The `postgres` CI job:** the `postgres:16` service waits on a
+    `pg_isready` health check. The DSN in the workflow names a throwaway
+    database in the service container, so it is not a secret.
+  - **Import path in the README:** the README imports `PostgresStore` from
+    `branchy.stores`. It is not exported from `branchy`, so `import branchy`
+    never needs psycopg.
+  - **Checking the wheel:** a wheel installed without the extra imports, and
+    `open_store("postgresql://...")` raises the "install
+    branchy-chat[postgres]" `ImportError`. The viewer command turns that error
+    into a usage error.
+  - **Publishing:** 0.5.0 and 0.6.0 are both unpublished. The release workflow
+    runs from the default branch, so both tags wait for this branch to be
+    merged.
 
 ### Verification Plan
 
