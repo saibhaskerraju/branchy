@@ -2,22 +2,18 @@
 Commands: /tree  /why  /store  /quit
 
 Same as terminal.py, but conversations are stored in Postgres instead of
-SQLite, so several processes can share one thread. Needs the [postgres] extra:
-    uv pip install -e ".[postgres]"
+SQLite, so several processes can share one thread.
 
-Start the Postgres service from compose.yml first:
-    docker compose up -d postgres
-
-That service is not published on the host, so reach it either
-  - from inside the compose network (the dev container):
-        BRANCHY_STORE=postgresql://branchy:branchy@postgres:5432/branchy_test
-  - or from the host, with the port published (as the CI job does):
-        docker compose -f compose.yml -f compose.pg-host.yml up -d postgres
-        BRANCHY_STORE=postgresql://branchy:branchy@localhost:5432/branchy_test
+Run it inside the dev container. compose.yml starts the `postgres` service
+with it, and the script's default URL points at that service:
+    postgresql://branchy:branchy@postgres:5432/branchy_test
+The service is reachable only inside the compose network, not from the host.
+`uv sync` in the dev container already installs the [postgres] extra.
 
 Reads the model from the environment (set in .env.local):
-LLM_MODEL, LLM_API_KEY, LLM_API_BASE (optional); the store from BRANCHY_STORE,
-the thread from BRANCHY_THREAD (default "postgres-demo")."""
+LLM_MODEL, LLM_API_KEY, LLM_API_BASE (optional). BRANCHY_STORE overrides the
+Postgres URL, BRANCHY_THREAD the thread (default "postgres-demo"), and
+BRANCHY_VIEWER_PORT the viewer port (default 8787)."""
 
 import asyncio
 import json
