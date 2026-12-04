@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import sqlite3
 
 import pytest
@@ -219,13 +220,20 @@ async def test_first_save_sets_user_version(tmp_path):
 async def test_reads_never_write_the_file(tmp_path):
     """A 0.4.0 file (user_version 0) opened for reads only stays unchanged,
     as the viewer needs on a read-only volume."""
-    from branchy.store import SQLiteStore as OldStore
+    from branchy.stores.sqlite import _SCHEMA  # the 0.4.0 schema, unchanged
 
     path = tmp_path / "old.db"
-    old = OldStore(path)
-    old.save_turn("t", {"seq": 2, "active_root_id": "u1"}, turn_rows(1),
-                  [sticker("u1", 2)], expected_version=0)
-    old.close()
+    with sqlite3.connect(path) as conn:  # what 0.4.0 wrote: no user_version
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.executescript(_SCHEMA)
+        conn.execute("INSERT INTO trees VALUES('t', 2, 1, 'u1', '')")
+        for n in turn_rows(1):
+            conn.execute(
+                "INSERT INTO nodes VALUES(?,?,?,?,?,?,?,?,?)",
+                ("t", n["message_id"], n["parent_message_id"], n["node_type"],
+                 n["content"], n["created_seq"], "", 0,
+                 json.dumps(n["routing"]) if n["routing"] else None))
+        conn.execute("INSERT INTO stickers VALUES('t', 'u1', 'topic u1', 2)")
     with sqlite3.connect(path) as conn:  # fold the WAL into the main file
         conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
     digest = hashlib.sha256(path.read_bytes()).hexdigest()

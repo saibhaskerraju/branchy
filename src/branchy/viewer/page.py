@@ -85,7 +85,8 @@ HTML = r"""<!DOCTYPE html>
   "use strict";
   var inline = document.getElementById("snapshot");
   var staticMode = !!inline;
-  var state = { collapsed: new Set(), selected: null, snap: null, etag: null };
+  var state = { collapsed: new Set(), selected: null, selThread: null, snap: null,
+                etag: null };
   var refreshMs = parseInt(document.body.getAttribute("data-refresh") || "0", 10) * 1000;
 
   if (staticMode) {
@@ -117,24 +118,24 @@ HTML = r"""<!DOCTYPE html>
     return [snap];  // single-tree shape tolerated
   }
 
-  function nodeById(snap, id) {
+  // message ids are unique only within a thread: every lookup is per thread
+  function threadId(tree) { return tree.thread_id || tree.tree_id || "default"; }
+
+  function treeById(snap, tid) {
     var trees = allTrees(snap);
     for (var t = 0; t < trees.length; t++)
-      for (var i = 0; i < trees[t].nodes.length; i++)
-        if (trees[t].nodes[i].message_id === id) return trees[t].nodes[i];
+      if (threadId(trees[t]) === tid) return trees[t];
     return null;
   }
 
-  function treeOf(snap, node) {
-    var trees = allTrees(snap);
-    for (var t = 0; t < trees.length; t++)
-      for (var i = 0; i < trees[t].nodes.length; i++)
-        if (trees[t].nodes[i].message_id === node.message_id) return trees[t];
+  function nodeIn(tree, id) {
+    if (!tree || !id) return null;
+    for (var i = 0; i < tree.nodes.length; i++)
+      if (tree.nodes[i].message_id === id) return tree.nodes[i];
     return null;
   }
 
-  function pathToRoot(snap, node) {
-    var tree = treeOf(snap, node);
+  function pathToRoot(tree, node) {
     var byId = {};
     if (tree) tree.nodes.forEach(function (n) { byId[n.message_id] = n; });
     var path = [], cur = node;
@@ -180,7 +181,7 @@ HTML = r"""<!DOCTYPE html>
 
     function li(tree, byParent, n) {
       var kids = byParent[n.message_id] || [];
-      var key = (tree.tree_id || "default") + ":" + n.message_id;
+      var key = threadId(tree) + "\u0000" + n.message_id;
       var collapsed = state.collapsed.has(key);
       var badges = '<span class="badge role-' +
         (n.node_type === "user" ? "u\">U" : "a\">A") + "</span>";
@@ -205,11 +206,13 @@ HTML = r"""<!DOCTYPE html>
         ? '<span class="caret">' + (collapsed ? "▸" : "▾") + "</span>"
         : '<span class="caret"></span>';
       var text = n.content.length > 80 ? n.content.slice(0, 80) + "…" : n.content;
+      var selected = state.selected === n.message_id &&
+        state.selThread === threadId(tree);
       var html = '<li class="node' + (collapsed ? " collapsed" : "") +
-        '" data-key="' + key + '" data-id="' + n.message_id + '"><div class="box' +
-        (state.selected === n.message_id ? " selected" : "") + '" data-key="' +
-        key + '" data-id="' +
-        n.message_id + '">' + caret + badges +
+        '" data-key="' + esc(key) + '"><div class="box' +
+        (selected ? " selected" : "") + '" data-key="' + esc(key) +
+        '" data-thread="' + esc(threadId(tree)) + '" data-id="' +
+        esc(n.message_id) + '">' + caret + badges +
         '<span class="snippet">' + esc(text) + "</span></div>";
       if (kids.length) {
         html += '<ul class="nodes">';
@@ -224,14 +227,14 @@ HTML = r"""<!DOCTYPE html>
     var grouped = {};
     var order = [];
     roots.forEach(function (r) {
-      var tid = r.tree.tree_id || "default";
+      var tid = threadId(r.tree);
       if (!grouped[tid]) { grouped[tid] = []; order.push(tid); }
       grouped[tid].push(r);
     });
     order.forEach(function (tid) {
       if (order.length > 1)
         html += '<li class="node"><div class="box"><span class="badge root">' +
-          "tree: " + esc(tid) + " · " + grouped[tid][0].tree.nodes.length +
+          "thread: " + esc(tid) + " · " + grouped[tid][0].tree.nodes.length +
           " nodes</span></div>";
       grouped[tid].forEach(function (r) {
         html += li(r.tree, r.byParent, r.node);
@@ -245,6 +248,7 @@ HTML = r"""<!DOCTYPE html>
       box.addEventListener("click", function (e) {
         e.stopPropagation();
         var id = box.getAttribute("data-id");
+        var thread = box.getAttribute("data-thread");
         var key = box.getAttribute("data-key");
         if (!id) return;
         if (e.target.classList.contains("caret")) {
@@ -254,6 +258,7 @@ HTML = r"""<!DOCTYPE html>
           return;
         }
         state.selected = id;
+        state.selThread = thread;
         render();
         renderDetail();
       });
@@ -274,14 +279,15 @@ HTML = r"""<!DOCTYPE html>
 
   function renderDetail() {
     var snap = state.snap, id = state.selected;
-    var node = id && nodeById(snap, id);
+    var tree = treeById(snap, state.selThread);
+    var node = nodeIn(tree, id);
     var pane = document.getElementById("detail-pane");
     if (!node) { pane.innerHTML = "<p>Select a node.</p>"; return; }
 
     var html = "";
     // Prompt/response pairing
     if (node.node_type === "assistant") {
-      var pu = nodeById(snap, node.parent_message_id);
+      var pu = nodeIn(tree, node.parent_message_id);
       if (pu) html += "<h3>Prompt</h3><pre class='pair-u'>" +
         esc(pu.content) + "</pre>";
       html += "<h3>Assistant</h3><pre class='pair-a'>" +
@@ -290,13 +296,14 @@ HTML = r"""<!DOCTYPE html>
       html += "<h3>User</h3><pre class='pair-u'>" + esc(node.content) + "</pre>";
       var kids = node.child_message_ids || [];
       if (kids.length) {
-        var child = nodeById(snap, kids[0]);
+        var child = nodeIn(tree, kids[0]);
         if (child) html += "<h3>Response</h3><pre class='pair-a'>" +
           esc(child.content) + "</pre>";
       }
     }
 
     html += "<h3>Metadata</h3>" + kvTable({
+      thread_id: threadId(tree),
       message_id: node.message_id, node_type: node.node_type,
       parent_message_id: node.parent_message_id,
       child_message_ids: node.child_message_ids,
@@ -307,10 +314,10 @@ HTML = r"""<!DOCTYPE html>
     if (node.node_type === "user" && node.routing) {
       var r = node.routing;
       function f(v) { return v === null || v === undefined ? "—" :
-        (typeof v === "number" ? v.toFixed(3) : v); }
+        (typeof v === "number" ? v.toFixed(3) : esc(v)); }
       function short(id) {
         if (!id) return "—";
-        var t = nodeById(snap, id);
+        var t = nodeIn(tree, id);
         var label = t ? (t.node_type === "user" ? "U " : "A ") +
           t.content.slice(0, 40) : "";
         return String(id).slice(0, 8) + (label ? " · " + label : "");
@@ -319,6 +326,9 @@ HTML = r"""<!DOCTYPE html>
         action: r.action, confidence: r.confidence, decided_by: r.decided_by,
         target: short(r.target_message_id), cues: (r.cues || []).join(", "),
         best_rel: r.best_rel, background: r.background, uncertainty: r.uncertainty,
+        stale: r.stale ? "yes (base v" + r.base_version + ", saved v" +
+          r.saved_version + ")" : null,
+        reclassified_from: r.reclassified_from,
         reason: r.reason,
       });
       if (r.llm) {
@@ -365,10 +375,10 @@ HTML = r"""<!DOCTYPE html>
       }
     }
 
-    var path = pathToRoot(snap, node);
+    var path = pathToRoot(tree, node);
     var rootId = path.length ? path[0].message_id : null;
     var sticker = null;
-    (snap.stickers || []).forEach(function (s) {
+    (tree.stickers || []).forEach(function (s) {
       if (s.root_id === rootId) sticker = s;
     });
     if (sticker)
@@ -385,7 +395,6 @@ HTML = r"""<!DOCTYPE html>
     html += "</ol>";
 
     // conversation from here: full subtree under the clicked node
-    var tree = treeOf(snap, node);
     if (tree) {
       var byId = {};
       tree.nodes.forEach(function (n) { byId[n.message_id] = n; });
@@ -416,9 +425,10 @@ HTML = r"""<!DOCTYPE html>
     }
 
     if (node.node_type === "user") {
-      var history = "(none - this message started a new thread)";
-      if (node.parent_message_id) {
-        var pp = pathToRoot(snap, nodeById(snap, node.parent_message_id));
+      var history = "(none: this message started a new topic)";
+      var parent = nodeIn(tree, node.parent_message_id);
+      if (parent) {
+        var pp = pathToRoot(tree, parent);
         history = pp.map(function (n) {
           return (n.node_type === "user" ? "User: " : "Assistant: ") + n.content;
         }).join("\n");
@@ -448,15 +458,21 @@ HTML = r"""<!DOCTYPE html>
     allTrees(state.snap).forEach(function (tree) {
       tree.nodes.forEach(function (n) {
         if ((n.child_message_ids || []).length)
-          state.collapsed.add((tree.tree_id || "default") + ":" + n.message_id);
+          state.collapsed.add(threadId(tree) + "\u0000" + n.message_id);
       });
     });
     render();
   });
 
   poll();
-  if (window.location.hash.length > 1)
-    state.selected = decodeURIComponent(window.location.hash.slice(1));
+  // #<thread>/<message id> selects a node
+  if (window.location.hash.length > 1) {
+    var parts = window.location.hash.slice(1).split("/");
+    if (parts.length === 2) {
+      state.selThread = decodeURIComponent(parts[0]);
+      state.selected = decodeURIComponent(parts[1]);
+    }
+  }
   if (!staticMode && refreshMs > 0) {
     setInterval(function () {
       if (document.getElementById("autorefresh").checked) poll();

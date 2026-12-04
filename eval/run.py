@@ -27,6 +27,7 @@ Metrics
 from __future__ import annotations
 
 import argparse
+import asyncio
 import dataclasses
 import hashlib
 import json
@@ -39,6 +40,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from branchy import ConversationTree, RouterConfig, ThreadRouter  # noqa: E402
+from branchy.llm import describe_error  # noqa: E402
 from branchy.router import RoutingJudge  # noqa: E402
 
 
@@ -49,30 +51,47 @@ def load(paths: list[Path]) -> list[dict]:
     return convs
 
 
-def cached_judge(kinds: list[str]) -> tuple[RoutingJudge, callable]:
-    """A RoutingJudge on the env model, with answers cached on disk."""
+def cached_judge(kinds: list[str]) -> tuple[RoutingJudge, callable, callable]:
+    """(judge, acomplete, save): a RoutingJudge on the env model, an async
+    completion with answers cached on disk, and the cache's save()."""
     model = os.environ["LLM_MODEL"]
-    live = RoutingJudge.from_litellm(
+    _, live = RoutingJudge.from_litellm(
         model, os.environ.get("LLM_API_KEY"), os.environ.get("LLM_API_BASE") or None
     )
     path = ROOT / "eval" / "llm_cache" / (re.sub(r"[^A-Za-z0-9._-]", "_", model) + ".json")
     cache = json.loads(path.read_text("utf-8")) if path.exists() else {}
 
-    def complete(messages: list[dict]) -> str:
+    async def acomplete(messages: list[dict]) -> str:
         key = hashlib.sha256(json.dumps(messages, sort_keys=True).encode()).hexdigest()
         if key not in cache:
-            cache[key] = live.complete(messages)
+            cache[key] = await live(messages)
         return cache[key]
 
     def save() -> None:
         path.parent.mkdir(exist_ok=True)
         path.write_text(json.dumps(cache, indent=1, sort_keys=True), "utf-8")
 
-    return RoutingJudge(complete, kinds=kinds, model_name=model), save
+    return RoutingJudge(kinds=kinds, model_name=model), acomplete, save
 
 
-def run(convs: list[dict], router: ThreadRouter, verbose: bool,
-        judge: RoutingJudge | None = None) -> dict:
+async def check(judge: RoutingJudge, acomplete, tree, message, d, router):
+    """The LLM check of one decision: prepare, await the model, conclude."""
+    request = judge.prepare(tree, message, d, router)
+    if request is None:
+        return d
+    answer = error = None
+    if request.error:
+        error = request.error
+    else:
+        try:
+            answer = await acomplete(request.messages)
+        except Exception as exc:
+            error = describe_error(exc)
+    return judge.conclude(tree, d, router, request, answer=answer, error=error)
+
+
+async def run(convs: list[dict], router: ThreadRouter, verbose: bool,
+              judge: RoutingJudge | None = None, acomplete=None) -> dict:
     stats = dict(turns=0, exact=0, accepted=0, loss=0, new_tp=0, new_fp=0, new_fn=0,
                  fork_pred=0, fork_ok=0, err_firm=0, err_tent=0, tent=0,
                  llm=0, llm_fixed=0, llm_broke=0, llm_moved_still_wrong=0, llm_failed=0)
@@ -91,7 +110,7 @@ def run(convs: list[dict], router: ThreadRouter, verbose: bool,
             d = router.route(tree, turn["user"])
             if judge is not None:
                 rules_ok = d.target_message_id == gold_parent or d.target_message_id in accept
-                d = judge.review(tree, turn["user"], d, router)
+                d = await check(judge, acomplete, tree, turn["user"], d, router)
                 if d.llm is not None:
                     stats["llm"] += 1
                     stats["llm_failed"] += bool(d.llm.error)
@@ -177,9 +196,10 @@ def main() -> None:
     router = ThreadRouter(RouterConfig(**overrides))
     convs = load(files)
     print(f"{len(convs)} conversations from {', '.join(f.name for f in files)}")
-    judge, save = cached_judge(args.llm_kinds.split(",")) if args.llm else (None, None)
+    judge, acomplete, save = (cached_judge(args.llm_kinds.split(",")) if args.llm
+                              else (None, None, None))
     try:
-        report(run(convs, router, args.verbose, judge))
+        report(asyncio.run(run(convs, router, args.verbose, judge, acomplete)))
     finally:
         if save:
             save()

@@ -21,9 +21,8 @@ class LiteLLMClient:
     string is passed verbatim; provider prefixes (e.g. "anthropic/…" or
     "openai/…" for a custom api_base) follow litellm's rules.
 
-    Used for the replies (reply, areply) and for reviewing TENTATIVE routing
-    decisions (complete, acomplete; ADR 0004). The async methods call
-    litellm.acompletion.
+    Used for the replies (areply) and for checking TENTATIVE routing
+    decisions (acomplete; ADR 0004), both on litellm.acompletion.
     """
 
     def __init__(
@@ -60,27 +59,14 @@ class LiteLLMClient:
             kwargs["api_base"] = self.api_base
         return kwargs
 
-    def complete(self, messages: list[dict], **overrides) -> str:
-        """Chat messages in, the model's text out."""
-        response = self._litellm.completion(**self._kwargs(messages, overrides))
-        return response.choices[0].message.content or ""
-
     async def acomplete(self, messages: list[dict], **overrides) -> str:
-        """complete(), awaited on litellm.acompletion."""
+        """Chat messages in, the model's text out."""
         response = await self._litellm.acompletion(**self._kwargs(messages, overrides))
         return response.choices[0].message.content or ""
 
-    def reply(self, history: list[dict], user_message: str) -> str:
-        """The assistant reply, given the routed branch's history as
-        {"role", "content"} turns (empty for a new topic)."""
-        messages = [{"role": "system", "content": self.system_prompt}]
-        messages.extend(history)
-        messages.append({"role": "user", "content": user_message})
-        return self.complete(messages)
-
     async def areply(self, messages: list[dict]) -> str:
         """The assistant reply to messages: the routed history followed by the
-        new user message. The system prompt is sent first, as reply() does."""
+        new user message. The system prompt is sent first."""
         return await self.acomplete(
             [{"role": "system", "content": self.system_prompt}, *messages]
         )

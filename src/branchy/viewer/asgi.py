@@ -1,16 +1,18 @@
 from __future__ import annotations
 
-from typing import Callable, Optional
+from typing import Awaitable, Callable, Optional
 
 from .core import ViewerCore
 
 
 def asgi_app(
-    snapshot_provider: Callable[[], dict],
+    snapshot_provider: Callable[[], Awaitable[dict]],
     refresh_seconds: int = 2,
-    version_provider: Optional[Callable[[], int]] = None,
+    version_provider: Optional[Callable[[], Awaitable[int]]] = None,
+    thread_provider: Optional[Callable[[str], Awaitable[Optional[dict]]]] = None,
 ):
-    """Pure ASGI 3 app serving the viewer (no framework imports)."""
+    """Pure ASGI 3 app serving the viewer (no framework imports). The
+    providers are async callables (see ViewerCore)."""
     from .server import _disabled
 
     if _disabled():
@@ -39,7 +41,8 @@ def asgi_app(
 
         return disabled_app
 
-    core = ViewerCore(snapshot_provider, refresh_seconds, version_provider)
+    core = ViewerCore(snapshot_provider, refresh_seconds, version_provider,
+                      thread_provider)
 
     async def app(scope, receive, send):
         if scope["type"] == "lifespan":
@@ -78,8 +81,9 @@ def asgi_app(
             k.decode("latin-1").lower(): v.decode("latin-1")
             for k, v in scope.get("headers", [])
         }
-        status, headers, body = core.handle(
-            scope["method"], rel, headers_in.get("if-none-match")
+        status, headers, body = await core.handle(
+            scope["method"], rel, headers_in.get("if-none-match"),
+            scope.get("query_string", b"").decode("latin-1"),
         )
         await send(
             {

@@ -708,6 +708,22 @@ no I/O.
   - `explain()` prints `stale: yes (base v<n>, saved v<m>)` and
     `reclassified from: <ACTION>`.
 
+- **Details settled in Step 7.**
+  - `ViewerCore` takes an optional async `thread_provider(thread_id)`.
+    `/api/node` loads only that thread through it, and the filtered
+    provider returns `None` for a thread outside the filter, which gives 404.
+  - The standalone server answers one request per connection
+    (`Connection: close`), with a 30 s read timeout and 400 for a malformed
+    request line.
+  - The page keys nodes by thread and message id, and the address fragment
+    that selects a node is `#<thread_id>/<message_id>`.
+  - `export_viewer_html(path, thread_id=None)` writes one thread (the
+    default thread when omitted).
+  - In 0.5.0 a `store=` string that contains `://` raises `ValueError`;
+    URLs arrive with `open_store()` in 0.6.0.
+  - `add_message()` on a replayed turn returns the stored turn without
+    calling the model.
+
 ### 13. Logging
 
 Events go to the `branchy` logger as `logger.<level>(event, extra=fields)`.

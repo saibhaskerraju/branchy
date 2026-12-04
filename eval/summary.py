@@ -18,6 +18,7 @@ only: the TopiOCQA sets are git-ignored and absent in CI.
 from __future__ import annotations
 
 import argparse
+import asyncio
 import json
 import sys
 import time
@@ -82,7 +83,8 @@ def main() -> None:
         (sets.append((name, [topi / f])) if (topi / f).exists() else missing.append(name))
 
     router = ThreadRouter()
-    judge, save = cached_judge(["band", "reference", "margin"]) if args.llm else (None, None)
+    judge, acomplete, save = (cached_judge(["band", "reference", "margin"]) if args.llm
+                              else (None, None, None))
     head = (f"{'set':<22}{'turns':>7}{'correct':>9}{'lost':>8}{'NEW prec':>10}"
             f"{'NEW rec':>9}{'forks ok':>10}{'tent':>7}{'FIRM err':>10}")
     print(head)
@@ -92,7 +94,8 @@ def main() -> None:
     counts: dict[str, dict[str, int]] = {}
     try:
         for name, files in sets:
-            s = run(load(files), router, verbose=False, judge=judge)
+            s = asyncio.run(run(load(files), router, verbose=False, judge=judge,
+                                acomplete=acomplete))
             if name in bundled:
                 counts[name] = {k: s[k] for k in BASELINE_KEYS}
             attach = s["turns"] - s["new_tp"] - s["new_fn"]
