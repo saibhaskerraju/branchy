@@ -40,6 +40,55 @@ Use it for long, multi-topic chats such as assistants, support and
 research. For short single-topic chats, sending the whole conversation is
 simpler.
 
+## How it works: seven messages, one tree
+
+One conversation that mixes two topics, in the order a person might really
+write it. In each picture, **blue** is the history the LLM receives for the new
+message, **orange** is the new message and its reply, and **grey** is stored but
+not sent. `U<n>` is the n-th user message and `A<n>` its reply. The pictures
+are drawn from the real router's decisions (`make diagrams`); still versions
+are next to them in [docs/images](https://github.com/saibhaskerraju/branchy/tree/master/docs/images/).
+
+![Turn 1, NEW: "How do I deploy my FastAPI app with Docker?" starts the Docker topic. No history is sent.](https://raw.githubusercontent.com/saibhaskerraju/branchy/master/docs/images/story-turn-1-animated.svg)
+
+![Turn 2, CONTINUE: "How do I add a healthcheck to the container?" continues under A1. The LLM receives U1 and A1.](https://raw.githubusercontent.com/saibhaskerraju/branchy/master/docs/images/story-turn-2-animated.svg)
+
+![Turn 3, NEW: "Unrelated: can you suggest a 3-day beginner workout plan?" starts a second topic. No history is sent, where a flat transcript would send the 4 Docker messages.](https://raw.githubusercontent.com/saibhaskerraju/branchy/master/docs/images/story-turn-3-animated.svg)
+
+![Turn 4, SWITCH: "What port should uvicorn listen on inside the container?" returns to the Docker branch under A2. The LLM receives U1, A1, U2 and A2; the workout plan is left out.](https://raw.githubusercontent.com/saibhaskerraju/branchy/master/docs/images/story-turn-4-animated.svg)
+
+![Turn 5, FORK, TENTATIVE: "Going back to the .dockerignore, should I also exclude tests and the .env file?" branches off A1. The rules are unsure, so the LLM is asked; it also picks A1. The LLM receives U1 and A1; the healthcheck, the port and the workout plan are left out.](https://raw.githubusercontent.com/saibhaskerraju/branchy/master/docs/images/story-turn-5-animated.svg)
+
+![Turn 6, CONTINUE with reply_to=A5: a bare "why?" would start a new topic, so the app places it under A5 itself. The LLM receives U1, A1, U5 and A5.](https://raw.githubusercontent.com/saibhaskerraju/branchy/master/docs/images/story-turn-6-animated.svg)
+
+![Turn 7, SWITCH: "Back to the workout plan: how long should each session be on day 1?" returns to the workout topic under A3. The LLM receives U3 and A3, 2 of the 12 stored messages.](https://raw.githubusercontent.com/saibhaskerraju/branchy/master/docs/images/story-turn-7-animated.svg)
+
+| Turn | Message | Placement | Decided by | History sent by branchy | A flat transcript sends |
+|---|---|---|---|---|---|
+| 1 | How do I deploy my FastAPI app with Docker? | new topic | rules (`FIRM`) | none | none |
+| 2 | How do I add a healthcheck to the container? | continue under A1 | rules (`FIRM`) | 2 messages | 2 messages |
+| 3 | Unrelated: can you suggest a 3-day beginner workout plan? | new topic | rules (`FIRM`) | none | 4 messages |
+| 4 | What port should uvicorn listen on inside the container? | switch to A2 | rules (`FIRM`) | 4 messages | 6 messages |
+| 5 | Going back to the .dockerignore, should I also exclude tests and the .env file? | fork under A1 | rules (`TENTATIVE`), confirmed by the LLM | 2 messages | 8 messages |
+| 6 | why? | continue under A5 | you (`reply_to=`) | 4 messages | 10 messages |
+| 7 | Back to the workout plan: how long should each session be on day 1? | switch to A3 | rules (`FIRM`) | 2 messages | 12 messages |
+
+What this shows:
+
+- **Topics stay separate.** The workout question gets no Docker history, and
+  the Docker questions never see the workout plan.
+- **You can come back to a topic.** Turns 4 and 7 pick a topic up where it
+  left off.
+- **Detours are dropped.** Turn 5 goes back to the first answer and leaves out
+  the healthcheck and port discussion.
+- **The LLM is asked only when the rules are unsure.** Turn 5 is the only
+  `TENTATIVE` placement; the other turns cost no model call.
+- **You have the last word.** A bare "why?" has nothing to match, so the app
+  places it with `reply_to=` (turn 6).
+- **Long conversations stay small.** Over the seven turns branchy sends 14
+  history messages (2,461 characters) where a flat transcript sends 42 (6,678
+  characters): 63% fewer characters.
+
 ## Install
 
 ```bash

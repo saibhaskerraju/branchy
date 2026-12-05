@@ -1,4 +1,4 @@
-.PHONY: print help test test-postgres test-no-postgres eval eval-llm check topiocqa datasets eval-real adversarial stress perf test-plan eval-real-llm llm-stability test-plan-llm
+.PHONY: print help test test-postgres test-no-postgres eval eval-llm check topiocqa datasets eval-real adversarial stress perf test-plan eval-real-llm llm-stability test-plan-llm diagrams
 
 PY = /workspace/.venv/bin/python
 
@@ -45,6 +45,9 @@ DATA AND SINGLE STEPS  (results in eval/results/, summarised in REPORT.md)
   make eval-real         routing quality on the real datasets, rules only (~2 min)
   make adversarial       routing on hard inputs (bare follow-ups, returns, cues)
   make perf              latency, throughput, viewer size, memory (~45 min)
+
+DOCS
+  make diagrams          redraw docs/images/story-turn-*.svg (README story) with the real router
 
 ONE-TIME SETUP
   playwright install chromium   needed by make stress (viewer tests)
@@ -131,3 +134,9 @@ llm-stability:
 
 # both, after `make datasets`
 test-plan-llm: eval-real-llm llm-stability
+
+# ------------------------------------------------------------ docs
+# the README story pictures, still and animated; fails if the router no longer
+# places the story's messages as drawn (tests/test_story_diagrams.py checks it)
+diagrams:
+	$(PY) tools/make_story_diagrams.py
