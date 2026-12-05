@@ -12,7 +12,10 @@ minor versions may contain breaking changes.
 Conversations can now be stored in PostgreSQL, so several app instances on
 different machines can share them
 ([design 0005](docs/designs/0005-async-route-record-postgres.md), §10).
-Nothing from 0.5.0 changes or is removed.
+This release also fixes nine bugs found by a stress test of the whole
+library ([REPORT.md](REPORT.md)). Two inputs that 0.5.0 accepted are now
+refused with `ValueError` (see Changed). Nothing else from 0.5.0 changes or
+is removed.
 
 ### Added
 
@@ -47,6 +50,34 @@ Nothing from 0.5.0 changes or is removed.
   that lands on another instance behind a load balancer still gets
   `304 Not Modified`. The page sends one poll at a time and keeps the current
   tree when a request fails.
+- An empty `thread_id` or `message_id` (`""`) raises `ValueError`. Before,
+  `thread_id=""` silently used the default thread, so callers with an empty
+  session id shared one conversation. Pass `None` (or nothing) for the
+  default.
+- A NUL character (`\x00`) in a prompt or answer raises `ValueError` on
+  every store. Before, SQLite stored it and PostgreSQL failed with a
+  `DataError`.
+
+### Fixed
+
+- `export_viewer_html()` wrote a page that showed nothing, for every thread.
+- A message containing `<!--<script>` broke the exported page.
+- An empty or whitespace-only message crashed `record()` with `IndexError`.
+- The LLM check read a sentence such as "It is a new topic." as option A,
+  and overrode the rules with it. Prose answers now keep the rules'
+  placement, and bare letters ("B", "b", "**B**") are read as before.
+- After PostgreSQL dropped idle connections (restart, failover, proxy
+  timeout), the next call on each pooled connection failed. Connections are
+  now checked when taken from the pool.
+- Several processes opening a new SQLite file at the same moment could fail
+  with "database is locked".
+- `record()` got slow on long threads: 4.2 s per save at 5,000 turns, now
+  about 0.46 s. The stored topic summaries are unchanged.
+
+### Documentation
+
+- README: a "Why branchy" section, and a Limitations section with measured
+  routing accuracy, input rules, speed and LLM behaviour.
 
 ## [0.5.0] - 2026-12-04
 
