@@ -54,8 +54,19 @@ where = ["src"]
 "branchy.router" = ["data/*"]
 
 [dependency-groups]
-dev = ["pytest>=8", "anyio>=4", "branchy-chat[postgres]"]
+dev = [
+    "pytest>=8",
+    "anyio>=4",
+    "branchy-chat[postgres]",
+    "hypothesis>=6.170.28",
+    "playwright>=1.65.3",
+    "html5lib>=1.1",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-pythonpath = ["src", "tests"]
+pythonpath = ["src", "tests", "tests/stress"]
+# the stress suite (tests/stress, docs/test-plan.md sections 3-6) runs only
+# with `make stress` (pytest -m stress)
+addopts = "-m 'not stress'"
+markers = ["stress: slow stress, fault-injection and property tests (make stress)"]

@@ -215,3 +215,7 @@ tools/.cache/
 
 # TopiOCQA-derived eval data (CC BY-NC-SA 4.0); rebuild with tools/build_topiocqa_eval.py
 eval/scenarios-topiocqa/*.json
+
+# real-conversation eval sets and results (third-party text; rebuilt by tools/build_eval_datasets.py)
+eval/scenarios-real/
+eval/results/

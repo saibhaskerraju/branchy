@@ -1,4 +1,4 @@
-.PHONY: print activate test test-postgres test-no-postgres eval eval-llm check topiocqa
+.PHONY: print activate test test-postgres test-no-postgres eval eval-llm check topiocqa datasets eval-real adversarial stress perf test-plan
 
 PY = /workspace/.venv/bin/python
 
@@ -43,3 +43,33 @@ check: test eval
 # download and convert TopiOCQA into eval/scenarios-topiocqa/ (git-ignored)
 topiocqa:
 	$(PY) tools/build_topiocqa_eval.py
+
+# ------------------------------------------------------------ test plan (docs/test-plan.md)
+# results land in eval/results/ (git-ignored); REPORT.md summarises them
+
+# download (pinned revisions + sha256) and convert TopiOCQA, QReCC, MultiWOZ 2.2,
+# oasst2 into eval/scenarios-real/ (git-ignored); 500 conversations per dataset
+datasets:
+	$(PY) tools/build_eval_datasets.py
+
+# section 2: routing quality on the real sets, teacher-forced and free-running,
+# 95% bootstrap intervals, disagreement samples for the audit (rules only)
+eval-real:
+	$(PY) eval/real.py
+
+# section 3: adversarial and metamorphic routing rates
+adversarial:
+	$(PY) eval/adversarial.py
+
+# sections 3-5 pass/fail: properties, differential, concurrency, faults, viewer.
+# Known bugs are strict xfails (BUG-n in REPORT.md). Needs Postgres and
+# `playwright install chromium` for the browser tests.
+stress:
+	BRANCHY_TEST_POSTGRES_DSN=$(BRANCHY_TEST_POSTGRES_DSN) $(PY) -m pytest -m stress tests/stress -q -p no:cacheprovider --junitxml eval/results/stress.xml
+
+# section 6: latency, throughput, viewer size, memory (100K turns: ~30 min)
+perf:
+	BRANCHY_TEST_POSTGRES_DSN=$(BRANCHY_TEST_POSTGRES_DSN) $(PY) tools/stress_perf.py
+
+# everything in the test plan, in order
+test-plan: datasets eval-real adversarial stress perf
