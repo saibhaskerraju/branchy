@@ -5,6 +5,32 @@ services:
       dockerfile: Dockerfile
     env_file:
       - .env.local
+    environment:
+      # the test database below; `make test` and `uv run pytest` read it
+      BRANCHY_TEST_POSTGRES_DSN: postgresql://branchy:branchy@postgres:5432/branchy_test
     volumes:
       - .:/workspace:cached
+    depends_on:
+      postgres:
+        condition: service_healthy
     command: sleep infinity
+
+  # Postgres for the PostgresStore tests (a throwaway test database: these
+  # credentials are not secrets). Reachable from the branchy service as
+  # postgres:5432; not published on the host.
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: branchy
+      POSTGRES_PASSWORD: branchy
+      POSTGRES_DB: branchy_test
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U branchy -d branchy_test"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  postgres-data:

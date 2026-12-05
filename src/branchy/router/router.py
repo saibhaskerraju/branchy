@@ -7,10 +7,12 @@ step numbers in comments refer to that document.
 
 from __future__ import annotations
 
+import threading
+from collections import OrderedDict
 from dataclasses import dataclass
-from typing import Literal, Optional
+from typing import Callable, Generic, Literal, Optional, TypeVar
 
-from pydantic import BaseModel, Field
+from pydantic import AliasChoices, BaseModel, Field
 
 from ..tree import ConversationTree
 from .embed import RouterData, Vec, cosine, load_router_data
@@ -116,11 +118,22 @@ class RoutingDecision(BaseModel):
     cues: list[str] = Field(default_factory=list)
     best_rel: Optional[float] = None
     background: Optional[float] = None
-    thread_id: Optional[str] = None
-    threads: list[ThreadScore] = Field(default_factory=list)
+    # the topic the message joins (id of the topic's first user message);
+    # 0.4.0 records stored it as "thread_id", so both names are read
+    topic_id: Optional[str] = Field(
+        default=None, validation_alias=AliasChoices("topic_id", "thread_id")
+    )
+    topics: list[ThreadScore] = Field(
+        default_factory=list, validation_alias=AliasChoices("topics", "threads")
+    )
     candidates: list[CandidateScore] = Field(default_factory=list)
     gates: list[GateCheck] = Field(default_factory=list)
     data_id: str = ""
+    # set when the turn is saved (record()); None for decisions never saved
+    base_version: Optional[int] = None   # the thread's version when routed
+    saved_version: Optional[int] = None  # the thread's version after the save
+    stale: bool = False  # another turn was saved between routing and saving
+    reclassified_from: Optional[Action] = None  # action at routing time, if it changed
 
     @property
     def tentative(self) -> bool:
@@ -185,6 +198,40 @@ def _gate(name: str, value: float, threshold: float, passed: bool, note: str = "
     )
 
 
+K = TypeVar("K")
+V = TypeVar("V")
+
+
+class _Memo(Generic[K, V]):
+    """A bounded least-recently-used map, safe across threads. Values are
+    derived from message content, which never changes, so evicting one only
+    costs recomputing it."""
+
+    def __init__(self, size: int) -> None:
+        if size < 1:
+            raise ValueError("memo_size must be at least 1")
+        self.size = size
+        self._items: OrderedDict[K, V] = OrderedDict()
+        self._lock = threading.Lock()
+
+    def __len__(self) -> int:
+        return len(self._items)
+
+    def get_or_compute(self, key: K, compute: Callable[[], V]) -> V:
+        with self._lock:
+            value = self._items.get(key)
+            if value is not None:
+                self._items.move_to_end(key)
+                return value
+        value = compute()  # outside the lock: two threads may both compute
+        with self._lock:
+            self._items[key] = value
+            self._items.move_to_end(key)
+            while len(self._items) > self.size:
+                self._items.popitem(last=False)
+        return value
+
+
 class ThreadRouter:
     """Places each new user message under one assistant message, or starts a
     new topic. Pure, deterministic, no LLM."""
@@ -193,31 +240,41 @@ class ThreadRouter:
         self,
         config: RouterConfig = RouterConfig(),
         data: Optional[RouterData] = None,
+        memo_size: int = 10_000,
     ) -> None:
+        """memo_size bounds the per-message memo (features and terms, keyed
+        by (thread id, message id): message ids are unique only within a
+        thread)."""
         self.config = config
         self.data = data or load_router_data(config.data_dir)
-        self._features: dict[str, _NodeFeatures] = {}
-        self._bg_cache: dict[str, float] = {}
+        self._features: _Memo[tuple[str, str], _NodeFeatures] = _Memo(memo_size)
+        self._terms: _Memo[tuple[str, str], list[str]] = _Memo(memo_size)
 
     # ------------------------------------------------------------ features
 
     def _node_features(self, tree: ConversationTree, assistant_id: str) -> _NodeFeatures:
         """Terms of the turn (user + assistant) and both embeddings. Message
-        content never changes, so this is cached by message id."""
-        cached = self._features.get(assistant_id)
-        if cached is not None:
-            return cached
-        a = tree.messages[assistant_id]
-        u = tree.messages.get(a.parent_message_id or "")
-        u_text = u.content if u else ""
-        emb = self.data.embedder
-        feats = _NodeFeatures(
-            terms=term_set(u_text) | term_set(a.content),
-            user_vec=emb.embed(topic_text(u_text)),
-            assistant_vec=emb.embed(topic_text(a.content)),
-        )
-        self._features[assistant_id] = feats
-        return feats
+        content never changes, so this is memoised by (thread, message) id."""
+
+        def compute() -> _NodeFeatures:
+            a = tree.messages[assistant_id]
+            u = tree.messages.get(a.parent_message_id or "")
+            u_text = u.content if u else ""
+            emb = self.data.embedder
+            return _NodeFeatures(
+                terms=term_set(u_text) | term_set(a.content),
+                user_vec=emb.embed(topic_text(u_text)),
+                assistant_vec=emb.embed(topic_text(a.content)),
+            )
+
+        return self._features.get_or_compute((tree.tree_id, assistant_id), compute)
+
+    def terms_of(self, thread_id: str, message_id: str, text: str) -> list[str]:
+        """A message's stemmed terms, memoised by (thread, message) id. Pass
+        it to ConversationTree.refresh_stickers so a fresh tree reuses them."""
+        from .text import terms
+
+        return self._terms.get_or_compute((thread_id, message_id), lambda: terms(text))
 
     def background_similarity(self, vec: Vec) -> float:
         """bg_percentile of the message's cosine to the background prompts."""
@@ -273,7 +330,7 @@ class ThreadRouter:
             confidence="FIRM",
             decided_by="explicit",
             reason=reason,
-            thread_id=state.root_of.get(target) if target else None,
+            topic_id=state.root_of.get(target) if target else None,
             data_id=self.data.data_id,
         )
 
@@ -550,8 +607,8 @@ class ThreadRouter:
             cues=cues.names(),
             best_rel=best,
             background=_r(bg),
-            thread_id=thread if target else None,
-            threads=thread_rows,
+            topic_id=thread if target else None,
+            topics=thread_rows,
             candidates=ranked[: cfg.max_candidates_reported],
             gates=gates,
             data_id=self.data.data_id,

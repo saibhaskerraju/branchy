@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "branchy-chat"
-version = "0.4.0"
+version = "0.6.0"
 description = "Conversation memory as a tree: each message is routed to the right branch, and the LLM gets only that branch's history."
 readme = "README.md"
 license = "Apache-2.0"
@@ -14,6 +14,7 @@ dependencies = [
     "pydantic>=2.12.5",
     "litellm>=1.103,<2",
     "tokenizers>=0.20",
+    "aiosqlite>=0.20",
 ]
 classifiers = [
     "Development Status :: 3 - Alpha",
@@ -40,6 +41,9 @@ Repository = "https://github.com/saibhaskerraju/branchy"
 Issues = "https://github.com/saibhaskerraju/branchy/issues"
 Changelog = "https://github.com/saibhaskerraju/branchy/blob/master/CHANGELOG.md"
 
+[project.optional-dependencies]
+postgres = ["psycopg[binary]>=3.2", "psycopg-pool>=3.2"]
+
 [tool.setuptools]
 package-dir = {"" = "src"}
 
@@ -50,8 +54,19 @@ where = ["src"]
 "branchy.router" = ["data/*"]
 
 [dependency-groups]
-dev = ["pytest>=8"]
+dev = [
+    "pytest>=8",
+    "anyio>=4",
+    "branchy-chat[postgres]",
+    "hypothesis>=6.170.28",
+    "playwright>=1.65.3",
+    "html5lib>=1.1",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-pythonpath = ["src", "tests"]
+pythonpath = ["src", "tests", "tests/stress"]
+# the stress suite (tests/stress, docs/test-plan.md sections 3-6) runs only
+# with `make stress` (pytest -m stress)
+addopts = "-m 'not stress'"
+markers = ["stress: slow stress, fault-injection and property tests (make stress)"]

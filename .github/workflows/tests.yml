@@ -1,0 +1,67 @@
+name: Tests
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv and Python
+        uses: astral-sh/setup-uv@v6
+        with:
+          python-version: '3.12'
+
+      - name: Install
+        run: uv sync
+
+      - name: Unit tests
+        run: uv run pytest -q
+
+      - name: Routing accuracy baseline (rules only, offline)
+        run: uv run python eval/summary.py --check-baseline eval/baseline.json
+
+  postgres:
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: branchy
+          POSTGRES_PASSWORD: branchy
+          POSTGRES_DB: branchy_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U branchy -d branchy_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    env:
+      # a throwaway database in the CI service container, not a secret
+      BRANCHY_TEST_POSTGRES_DSN: postgresql://branchy:branchy@localhost:5432/branchy_test
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv and Python
+        uses: astral-sh/setup-uv@v6
+        with:
+          python-version: '3.12'
+
+      - name: Install
+        run: uv sync --extra postgres
+
+      - name: Unit tests on every store, Postgres included
+        run: uv run pytest -q

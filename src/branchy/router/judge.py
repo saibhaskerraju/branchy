@@ -12,19 +12,28 @@ The LLM answers with one option letter. It cannot invent a placement, so it
 can never create a fork the router did not propose (forks hide context; see
 ADR 0001). Any failure (error, timeout, unparseable answer) keeps the
 router's decision: routing never breaks the chat.
+
+The review is split so the network call can be awaited outside the CPU work:
+
+    request = judge.prepare(tree, message, decision, router)  # None: no review
+    answer = await acomplete(request.messages)  # the caller times this call
+    decision = judge.conclude(tree, decision, router, request, answer=answer)
+
+On failure, the caller passes error=describe_error(exc) instead of answer.
 """
 
 from __future__ import annotations
 
 import re
 import time
-from typing import Callable, Iterable, Optional
+from dataclasses import dataclass, field
+from typing import Awaitable, Callable, Iterable, Optional
 
 from ..tree import ConversationTree
 from .router import LLMReview, RoutingDecision, ThreadRouter, derive_state
 
 # chat messages ([{"role", "content"}]) -> the model's text reply
-Complete = Callable[[list[dict]], str]
+AComplete = Callable[[list[dict]], Awaitable[str]]
 
 _LETTERS = "ABCDEFGHIJKLM"
 _NEW_LETTER = "N"
@@ -49,25 +58,37 @@ def _clip(text: str, n: int) -> str:
     return text if len(text) <= n else text[: n - 1] + "…"
 
 
+@dataclass
+class ReviewRequest:
+    """What prepare() hands to the caller: the prompt to send and the
+    placements it offers, by letter. error is set when prepare itself failed;
+    the caller then skips the call and passes the request to conclude()."""
+
+    messages: list[dict] = field(default_factory=list)
+    options: list[Optional[str]] = field(default_factory=list)
+    started_at: float = field(default_factory=time.monotonic)
+    error: str = ""
+
+
 class RoutingJudge:
     """Ask an LLM to settle TENTATIVE routing decisions.
 
-    complete: (messages) -> text. BranchingChat always builds one on its own
-    model; RoutingJudge.from_litellm(...) is for the eval and direct use.
+    The judge makes no call itself: prepare() builds the prompt, the caller
+    awaits the model, and conclude() applies the answer. BranchingChat uses
+    its own model; RoutingJudge.from_litellm(...) is for the eval and direct
+    use.
     kinds: which uncertainties to review ("band", "reference", "margin";
     see RoutingDecision.uncertainty). Default: all.
     """
 
     def __init__(
         self,
-        complete: Complete,
         *,
         kinds: Iterable[str] = ("band", "reference", "margin"),
         max_threads: int = 3,
         snippet_chars: int = 300,
         model_name: str = "",
     ) -> None:
-        self.complete = complete
         self.kinds = frozenset(kinds)
         self.max_threads = max_threads
         self.snippet_chars = snippet_chars
@@ -80,16 +101,21 @@ class RoutingJudge:
         api_key: Optional[str] = None,
         api_base: Optional[str] = None,
         *,
-        timeout: float = 10.0,
+        timeout: Optional[float] = None,
         **judge_kwargs,
-    ) -> "RoutingJudge":
-        """A judge on its own litellm model (BranchingChat builds one on its
-        reply model; this is for the eval and direct router use)."""
-        from ..llm import LiteLLMClient
+    ) -> "tuple[RoutingJudge, AComplete]":
+        """(judge, acomplete) on its own litellm model, for the eval and
+        direct router use: judge.prepare, await acomplete(request.messages),
+        then judge.conclude."""
+        from ..llm import JUDGE_TIMEOUT_S, LiteLLMClient
 
+        timeout = JUDGE_TIMEOUT_S if timeout is None else timeout
         client = LiteLLMClient(model, api_key=api_key, api_base=api_base)
-        return cls(lambda messages: client.complete(messages, timeout=timeout),
-                   model_name=model, **judge_kwargs)
+
+        async def acomplete(messages: list[dict]) -> str:
+            return await client.acomplete(messages, timeout=timeout)
+
+        return cls(model_name=model, **judge_kwargs), acomplete
 
     # ------------------------------------------------------------ options
 
@@ -98,7 +124,7 @@ class RoutingJudge:
     ) -> list[Optional[str]]:
         """Placements offered, most recently active thread first; None = new topic."""
         state = derive_state(tree, router.config.activity_decay)
-        ranked = [t.root_id for t in decision.threads]  # router's thread ranking
+        ranked = [t.root_id for t in decision.topics]  # router's topic ranking
         by_recency = sorted(
             state.thread_leaf,
             key=lambda r: tree.messages[state.thread_leaf[r]].created_seq,
@@ -148,38 +174,66 @@ class RoutingJudge:
         return (decision.tentative and decision.decided_by == "rules"
                 and decision.uncertainty in self.kinds)
 
-    def review(
+    def prepare(
         self,
         tree: ConversationTree,
         message: str,
         decision: RoutingDecision,
         router: ThreadRouter,
-    ) -> RoutingDecision:
-        """The decision to use: the router's, or the LLM's pick among options."""
+    ) -> Optional[ReviewRequest]:
+        """The review to ask for, or None when the decision is not reviewed
+        (FIRM, explicit, or a kind not in self.kinds). Never raises: an error
+        here comes back as a request with error set."""
         if not self.should_review(decision):
-            return decision
-        review = LLMReview(router_action=decision.action,
-                           router_target=decision.target_message_id,
-                           model=self.model_name)
-        started = time.monotonic()
+            return None
         try:
             opts = self.options(tree, decision, router)
-            review.options = opts
-            answer = self.complete(self.prompt(tree, message, opts))
+            return ReviewRequest(messages=self.prompt(tree, message, opts),
+                                 options=opts)
+        except Exception as exc:
+            from ..llm import describe_error
+
+            return ReviewRequest(error=describe_error(exc))
+
+    def conclude(
+        self,
+        tree: ConversationTree,
+        decision: RoutingDecision,
+        router: ThreadRouter,
+        request: ReviewRequest,
+        *,
+        answer: Optional[str] = None,
+        error: Optional[str] = None,
+        latency_ms: Optional[int] = None,
+    ) -> RoutingDecision:
+        """The decision to use: the router's, or the LLM's pick among the
+        request's options. Any error (prepare's, the call's, or an
+        unparseable answer) keeps the router's decision.
+
+        latency_ms is the time of the call alone; without it, the time since
+        request.started_at."""
+        if latency_ms is None:
+            latency_ms = int((time.monotonic() - request.started_at) * 1000)
+        opts = request.options
+        review = LLMReview(router_action=decision.action,
+                           router_target=decision.target_message_id,
+                           model=self.model_name, options=opts,
+                           latency_ms=latency_ms)
+        error = request.error or error
+        if not error:
             review.answer = _clip(answer or "", 40)
             letter = _parse_letter(answer or "", len(opts) - 1)
             if letter is None:
-                raise ValueError(f"no option letter in answer {review.answer!r}")
-            review.choice = letter
-            target = None if letter == _NEW_LETTER else opts[_LETTERS.index(letter)]
-        except Exception as exc:  # any failure keeps the router's decision
-            review.error = f"{type(exc).__name__}: {exc}"[:200]
-            review.latency_ms = int((time.monotonic() - started) * 1000)
+                error = f"ValueError: no option letter in answer {review.answer!r}"
+            else:
+                review.choice = letter
+        if error:
+            review.error = error[:200]
             return decision.model_copy(update={
                 "llm": review,
                 "reason": decision.reason + f" | llm failed, kept rules ({review.error})",
             })
-        review.latency_ms = int((time.monotonic() - started) * 1000)
+        target = None if review.choice == _NEW_LETTER else opts[_LETTERS.index(review.choice)]
         review.agreed = target == decision.target_message_id
         if review.agreed:
             return decision.model_copy(update={
@@ -191,7 +245,7 @@ class RoutingJudge:
             "llm": review,
             "action": action,
             "target_message_id": target,
-            "thread_id": state.root_of.get(target) if target else None,
+            "topic_id": state.root_of.get(target) if target else None,
             "decided_by": "llm",
             "reason": decision.reason
             + f" | llm chose {review.choice}: {action.lower()} (rules said "
@@ -199,10 +253,27 @@ class RoutingJudge:
         })
 
 
-def _parse_letter(answer: str, n_threads: int) -> Optional[str]:
-    """The first standalone option letter in the answer, if valid."""
-    valid = set(_LETTERS[:n_threads]) | {_NEW_LETTER}
-    for m in re.finditer(r"\b([A-Z])\b", answer.strip().upper()):
+# "A" and "I" followed by a lower-case word are the English article and
+# pronoun ("A new topic.", "I think B"), not option letters.
+_WORD_LETTER = re.compile(r"[AI] +[a-z]")
+
+
+def _parse_letter(answer: str, n_topics: int) -> Optional[str]:
+    """The option letter in the answer, if valid; None if there is none.
+
+    A bare letter in any case ("b", "**B**", "(B).") is taken as is. In
+    prose, only capital letters standing alone count, and the article "A" and
+    pronoun "I" are skipped, so "It is a new topic." has no letter (the
+    rules' decision stays) instead of being read as option A.
+    """
+    valid = set(_LETTERS[:n_topics]) | {_NEW_LETTER}
+    text = answer.strip()
+    bare = re.sub(r"[^A-Za-z]", "", text)
+    if len(bare) == 1:
+        return bare.upper() if bare.upper() in valid else None
+    for m in re.finditer(r"\b([A-Z])\b", text):
+        if _WORD_LETTER.match(text, m.start()):
+            continue
         if m.group(1) in valid:
             return m.group(1)
     return None

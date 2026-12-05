@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import re
+from collections import Counter
+from typing import Optional
 
 from ..models import MessageNode
 from ..tree import ConversationTree
@@ -21,11 +23,15 @@ def sticker_text(
     nodes: list[MessageNode],
     own_tokens: list[str],
     other_tokens: list[list[str]],
+    *,
+    doc_freq: Optional[Counter] = None,
 ) -> str:
     """Deterministic one-line summary: first sentence | keywords | last user line.
 
     nodes: the topic's messages by created_seq; own_tokens: their terms;
     other_tokens: the terms of every other topic (order does not matter).
+    doc_freq: optional, how many topics contain each term (this one included);
+    when given, other_tokens is not read (see top_keywords).
     """
     first_sentence = root.content.strip()
     match = _SENTENCE_END.search(first_sentence)
@@ -33,12 +39,13 @@ def sticker_text(
         first_sentence = first_sentence[: match.end()]
     first_sentence = first_sentence[:160].strip()
 
-    keywords = top_keywords(own_tokens, other_tokens, k=8)
+    keywords = top_keywords(own_tokens, other_tokens, k=8, doc_freq=doc_freq)
 
     user_nodes = [n for n in nodes if n.node_type == "user"]
     last_user_line = ""
     if user_nodes:
-        last_user_line = user_nodes[-1].content.strip().splitlines()[0][:160]
+        lines = user_nodes[-1].content.strip().splitlines()  # [] for a blank message
+        last_user_line = lines[0][:160] if lines else ""
 
     return f"{first_sentence} | {', '.join(keywords)} | {last_user_line}"
 

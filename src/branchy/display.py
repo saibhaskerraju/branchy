@@ -125,7 +125,7 @@ def describe(
 
 
 def explain(tree: ConversationTree, decision: Optional[RoutingDecision]) -> str:
-    """The decision in full: reason, cues, every check, thread and node scores."""
+    """The decision in full: reason, cues, every check, topic and node scores."""
     if decision is None:
         return "no routing yet"
     names = labels(tree)
@@ -140,6 +140,11 @@ def explain(tree: ConversationTree, decision: Optional[RoutingDecision]) -> str:
     ]
     if decision.uncertainty:
         out.append(f"uncertainty: {decision.uncertainty}")
+    if decision.stale:
+        out.append(f"stale: yes (base v{decision.base_version}, "
+                   f"saved v{decision.saved_version})")
+    if decision.reclassified_from:
+        out.append(f"reclassified from: {decision.reclassified_from}")
     if decision.llm is not None:
         r = decision.llm
         opts = ", ".join(name(t) if t else "NEW" for t in r.options)
@@ -162,9 +167,9 @@ def explain(tree: ConversationTree, decision: Optional[RoutingDecision]) -> str:
                 f"  {g.name:22s} {g.value:6.3f} vs {g.threshold:6.3f}  "
                 f"{'pass' if g.passed else 'fail'}  slack {g.slack:.3f}  {g.note}"
             )
-    if decision.threads:
-        out.append("threads:            best_rel  prior  score")
-        for t in decision.threads:
+    if decision.topics:
+        out.append("topics:             best_rel  prior  score")
+        for t in decision.topics:
             out.append(
                 f"  {name(t.root_id):16s}   {t.best_rel:6.3f} {t.prior:6.3f} {t.score:6.3f}"
                 + ("" if t.eligible else "  (below attach)")

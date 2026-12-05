@@ -66,6 +66,12 @@ default and a fork must earn it ([ADR 0002](0002-routing-algorithm.md), step 7).
 > below was met (all errors TENTATIVE), so the chat's LLM now reviews every
 > TENTATIVE decision. FIRM decisions and `ThreadRouter` itself are unchanged.
 
+> Amended by [ADR 0005](0005-async-route-record-postgres.md): from 0.5.0 a
+> *thread* is a whole conversation (`thread_id`), and what ADRs 0001–0004 call
+> a "thread" (a branch of topics under one root) is a *topic* (`topic_id`,
+> `topics`). Explicit placement (`reply_to`, `new_topic`) now goes through
+> `route()`, which `add_message()` calls.
+
 The router is deterministic: same tree + same message gives the same decision in
 any process on any machine. Uncertain decisions are flagged `TENTATIVE` rather
 than escalated to a model. Rationale:

@@ -1,7 +1,8 @@
 from __future__ import annotations
 
+from collections import Counter
 from datetime import datetime, timezone
-from typing import Optional
+from typing import Callable, Optional
 import threading
 import uuid
 
@@ -26,11 +27,17 @@ class ConversationTree:
         parent_message_id: Optional[str] = None,
         tentative: bool = False,
         routing: Optional[dict] = None,
+        user_message_id: Optional[str] = None,
     ) -> str:
+        """Add a user message and its reply; return the user message id.
+        user_message_id: the id to use (a caller's id); ValueError if it
+        exists. Default: a new uuid4."""
         with self._lock:
+            if user_message_id is not None and user_message_id in self.messages:
+                raise ValueError(f"message id already exists: {user_message_id!r}")
             # Create user node
             self.seq += 1
-            user_id = str(uuid.uuid4())
+            user_id = user_message_id or str(uuid.uuid4())
             user_node = MessageNode(
                 message_id=user_id,
                 content=user,
@@ -114,27 +121,42 @@ class ConversationTree:
             cached = self._terms_cache[node.message_id] = terms(node.content)
         return cached
 
-    def refresh_stickers(self) -> None:
+    def refresh_stickers(
+        self, terms_of: Optional[Callable[[str, str, str], list[str]]] = None
+    ) -> None:
         """Refresh every tower's sticker text. Same result as build_sticker for
         each root, but every topic's words are read once, not once per other
-        topic."""
+        topic.
+
+        terms_of(thread_id, message_id, text) returns a message's stemmed terms (for
+        example ThreadRouter.terms_of, whose memo outlives this tree). Without
+        it, the tree's own per-tree cache is used."""
         from .router.sticker import sticker_text
+
+        if terms_of is None:
+            get_terms = self._terms
+        else:
+            def get_terms(n: MessageNode) -> list[str]:
+                return terms_of(self.tree_id, n.message_id, n.content)
 
         with self._lock:
             by_root = self._nodes_by_root()
             tokens = {
-                r: [t for n in nodes for t in self._terms(n)]
+                r: [t for n in nodes for t in get_terms(n)]
                 for r, nodes in by_root.items()
             }
             roots = self.get_root_messages()
             topic_ids = {r.message_id for r in roots} | self.stickers.keys()
+            # how many topics contain each term, counted once for all topics
+            doc_freq = Counter(t for r in topic_ids for t in set(tokens.get(r, ())))
             for root in roots:
                 rid = root.message_id
                 text = sticker_text(
                     root,
                     by_root.get(rid, []),
                     tokens.get(rid, []),
-                    [tokens.get(r, []) for r in topic_ids if r != rid],
+                    [],
+                    doc_freq=doc_freq,
                 )
                 existing = self.stickers.get(root.message_id)
                 last_used = existing.last_used_seq if existing else 0
@@ -156,6 +178,7 @@ class ConversationTree:
         return {
             "schema": 1,
             "tree_id": self.tree_id,
+            "thread_id": self.tree_id,
             "version": self.version,
             "seq": self.seq,
             "active_root_id": self.active_root_id,
@@ -167,7 +190,7 @@ class ConversationTree:
     def from_dict(cls, data: dict) -> "ConversationTree":
         if data.get("schema") != 1:
             raise ValueError(f"unsupported snapshot schema: {data.get('schema')!r}")
-        tree = cls(tree_id=data.get("tree_id", "default"))
+        tree = cls(tree_id=data.get("thread_id") or data.get("tree_id", "default"))
         tree.messages = {
             node["message_id"]: MessageNode(**node) for node in data["nodes"]
         }

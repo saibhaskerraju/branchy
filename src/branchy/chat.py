@@ -1,30 +1,65 @@
+"""BranchingChat: route a message, let any model answer, record the turn
+(design 0005).
+
+One object serves the whole application: one router, one LiteLLM client and
+one store, with thread_id passed per call. It keeps no conversation in
+memory: every call loads the thread, works on a private copy and discards
+it. The store's version check is the only concurrency control.
+
+    async with BranchingChat(model="openai/gpt-4o-mini") as chat:
+        turn = await chat.route("How do I index a table?", thread_id="t1")
+        answer = await my_agent(turn.messages)      # any SDK, any model
+        turn = await chat.record(turn, answer)
+"""
+
 from __future__ import annotations
 
+import asyncio
+import functools
 import logging
-import os
 import sys
+import time
+import uuid
 from pathlib import Path
-from typing import Literal, Optional, Union
+from typing import Iterable, Literal, Optional
 
-from .llm import LiteLLMClient
-from . import display
-from .store import SQLiteStore, StoreConflict, TreeStore
+from . import core, display
+from .llm import JUDGE_TIMEOUT_S, LiteLLMClient, describe_error
+from .router import RouterConfig, ThreadRouter
+from .router.judge import RoutingJudge
+from .stores import SQLiteStore, StoreConflict, TreeStore
+from .tree import ConversationTree
+from .turn import Turn, check_id, check_text
 
 logger = logging.getLogger("branchy")
 
+DEFAULT_STORE_PATH = ".branchy/branchy.sqlite3"
 DEFAULT_VIEWER_HOST = "127.0.0.1"
 DEFAULT_VIEWER_PORT = 8787
 DEFAULT_VIEWER_REFRESH_SECONDS = 2
-from .router import RouterConfig, RoutingDecision, ThreadRouter
-from .router.judge import RoutingJudge
-from .tree import ConversationTree
+RECORD_ATTEMPTS = 5
 
 
-JUDGE_TIMEOUT_S = 10.0  # a slower review keeps the rules' decision
+def _open_store(postgres_url: Optional[str]) -> TreeStore:
+    """PostgresStore for a postgresql:// URL; otherwise SQLite in the file
+    .branchy/branchy.sqlite3 under the working directory (design 0005,
+    storage amendment). No I/O here: both open at the first call."""
+    if postgres_url is None:
+        path = Path(DEFAULT_STORE_PATH).resolve()
+        logger.info("store.sqlite", extra={"path": str(path)})
+        return SQLiteStore(path)
+    if not isinstance(postgres_url, str) or not postgres_url.startswith(
+            ("postgresql://", "postgres://")):
+        raise ValueError("postgres_url must be a postgresql:// URL or None (SQLite)")
+    from .stores.postgres import PostgresStore
+
+    logger.info("store.postgres")
+    return PostgresStore(postgres_url)
 
 
 class BranchingChat:
-    """Branch-aware chat manager that routes messages into a conversation tree."""
+    """Branch-aware conversation memory. Every method is a coroutine; the
+    object is bound to the event loop of its first awaited call."""
 
     def __init__(
         self,
@@ -34,310 +69,319 @@ class BranchingChat:
         api_base: Optional[str] = None,
         router_config: Optional[RouterConfig] = None,
         system_prompt: Optional[str] = None,
-        store: Union[TreeStore, str, os.PathLike, None, Literal["default"]] = "default",
-        tree_id: str = "default",
+        postgres_url: Optional[str] = None,
+        thread_id: str = "default",
+        memo_size: int = 10_000,
         viewer: bool = False,
         viewer_policy: Literal["auto", "allow", "deny"] = "auto",
+        viewer_threads: Optional[Iterable[str]] = None,
         viewer_host: str = DEFAULT_VIEWER_HOST,
         viewer_port: int = DEFAULT_VIEWER_PORT,
         viewer_refresh_seconds: int = DEFAULT_VIEWER_REFRESH_SECONDS,
     ) -> None:
-        """Create a chat instance.
+        """model: any litellm model string. It writes the replies in
+        add_message(), and it checks routing decisions the rules mark
+        TENTATIVE (ADR 0004); FIRM decisions never call it.
 
-        model: any litellm model string (provider prefixes and api_base follow
-        litellm's rules). It writes the replies, and it reviews routing
-        decisions the rules mark TENTATIVE (ADR 0004); FIRM decisions never
-        call it.
+        postgres_url: a postgresql:// URL stores conversations in Postgres
+        (branchy-chat[postgres]); branchy creates its tables. None (the
+        default) stores them in SQLite, in .branchy/branchy.sqlite3 under
+        the working directory.
+        thread_id: the default for calls that pass none.
         """
-
         if not model:
             raise ValueError("model is required")
-        kwargs = {}
-        if system_prompt is not None:
-            kwargs["system_prompt"] = system_prompt
-        self.llm = LiteLLMClient(
-            model=model, api_key=api_key, api_base=api_base, **kwargs
-        )
+        self.thread_id = check_id(thread_id, "thread_id")
+        kwargs = {} if system_prompt is None else {"system_prompt": system_prompt}
+        self.llm = LiteLLMClient(model=model, api_key=api_key, api_base=api_base,
+                                 **kwargs)
+        self.store = _open_store(postgres_url)
+        self.router = ThreadRouter(config=router_config or RouterConfig(),
+                                   memo_size=memo_size)
+        # checks every TENTATIVE decision, never a FIRM one (ADR 0004)
+        self.judge = RoutingJudge(model_name=model)
 
-        if isinstance(store, TreeStore):
-            self.store: Optional[TreeStore] = store
-        elif store is None:
-            self.store = None
-        elif store == "default":
-            self.store = SQLiteStore(".branchy/branchy.sqlite3")
-        else:
-            self.store = SQLiteStore(store)
-
-        if self.store is not None:
-            snap = self.store.load(tree_id)
-            self.tree = (
-                ConversationTree.from_dict(snap)
-                if snap
-                else ConversationTree(tree_id=tree_id)
-            )
-            logger.info(
-                "branchy store: %s (tree '%s', %d nodes loaded)",
-                getattr(self.store, "path", repr(self.store)),
-                tree_id,
-                len(self.tree.messages),
-            )
-        else:
-            self.tree = ConversationTree(tree_id=tree_id)
-
-        self.router = ThreadRouter(config=router_config or RouterConfig())
-        # reviews every TENTATIVE decision, never a FIRM one (ADR 0004)
-        self.routing_judge = RoutingJudge(
-            lambda messages: self.llm.complete(messages, timeout=JUDGE_TIMEOUT_S),
-            model_name=model,
-        )
-        self.last_decision: Optional[RoutingDecision] = None
-        self.last_message_id: Optional[str] = None
-
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._viewer = None
+        self._viewer_wanted = viewer
+        self._viewer_policy = viewer_policy
+        self._viewer_threads = (None if viewer_threads is None else
+                                [check_id(t, "thread_id") for t in viewer_threads])
         self._viewer_host = viewer_host
         self._viewer_port = viewer_port
         self._viewer_refresh = viewer_refresh_seconds
-        self._viewer_policy = viewer_policy
-        if viewer:
-            self.start_viewer()
+        if viewer and self._viewer_threads is None:
+            self._providers(None)  # ValueError now, not at the first call
 
-    def _snapshot_provider(self):
-        if self.store is not None:
-            return self.store.snapshot_all
-        return self.tree.snapshot
+    # ------------------------------------------------------------ plumbing
 
-    def _version_provider(self):
-        """Cheap version read for the viewer's 'anything new?' check."""
-        if self.store is not None:
-            return self.store.global_version
-        return lambda: self.tree.version
+    def _bind(self) -> None:
+        """Bind to the running loop on first use; refuse any other loop."""
+        loop = asyncio.get_running_loop()
+        if self._loop is None:
+            self._loop = loop
+        elif self._loop is not loop:
+            raise RuntimeError(
+                "this BranchingChat is bound to another event loop; keep one "
+                "asyncio.run(main()) for the whole program and create the chat "
+                "inside it"
+            )
 
-    def start_viewer(self) -> None:
-        """Start the standalone HTML tree viewer (idempotent).
+    async def _enter(self) -> None:
+        """Every public coroutine starts here."""
+        self._bind()
+        if self._viewer_wanted:
+            self._viewer_wanted = False
+            await self._start_viewer(policy=self._viewer_policy)
 
-        Policy: 'deny' never starts; 'auto' suppresses the standalone server
-        when a web server process is detected; 'allow' always starts.
+    async def _run(self, fn, /, *args, **kwargs):
+        """CPU work (everything in core.py) runs in the executor."""
+        return await self._loop.run_in_executor(
+            None, functools.partial(fn, *args, **kwargs))
+
+    async def _tree(self, thread_id: Optional[str]) -> ConversationTree:
+        thread_id = check_id(self.thread_id if thread_id is None else thread_id, "thread_id")
+        snap = await self.store.load(thread_id)
+        return await self._run(core.build_tree, snap, thread_id)
+
+    async def __aenter__(self) -> "BranchingChat":
+        await self._enter()
+        return self
+
+    async def __aexit__(self, *exc) -> None:
+        await self.aclose()
+
+    async def aclose(self) -> None:
+        """Stop the viewer and close the store."""
+        await self.stop_viewer()
+        await self.store.aclose()
+
+    # ------------------------------------------------------------ route / record
+
+    async def route(
+        self,
+        prompt: str,
+        *,
+        thread_id: Optional[str] = None,
+        message_id: Optional[str] = None,
+        reply_to: Optional[str] = None,
+        new_topic: bool = False,
+    ) -> Turn:
+        """Place prompt in the thread and return the Turn with its history.
+        Writes nothing. With a message_id that is already recorded (and the
+        same prompt), returns the stored turn (turn.replayed).
+
+        reply_to: place under this assistant message id (explicit).
+        new_topic: start a new topic (explicit).
         """
+        await self._enter()
+        thread_id = check_id(self.thread_id if thread_id is None else thread_id, "thread_id")
+        message_id = check_id(str(uuid.uuid4()) if message_id is None else message_id,
+                              "message_id")
+        check_text(prompt, "prompt")
+        snap = await self.store.load(thread_id)
+        plan = await self._run(core.plan_route, snap, thread_id, prompt,
+                               message_id=message_id, reply_to=reply_to,
+                               new_topic=new_topic, router=self.router,
+                               judge=self.judge)
+        if plan.turn is not None:
+            logger.info("route.replayed",
+                        extra={"thread_id": thread_id, "message_id": message_id})
+            return plan.turn
+
+        answer = error = latency_ms = None
+        request = plan.review_request
+        if request is not None:
+            if request.error:
+                error = request.error
+            else:
+                started = time.monotonic()
+                try:  # only the network call is inside the timeout
+                    answer = await asyncio.wait_for(
+                        self.llm.acomplete(request.messages), JUDGE_TIMEOUT_S)
+                except Exception as exc:  # any failure keeps the rules' placement
+                    error = describe_error(exc, timeout=JUDGE_TIMEOUT_S)
+                latency_ms = int((time.monotonic() - started) * 1000)
+            if error:
+                logger.warning("check.failed", extra={
+                    "thread_id": thread_id, "message_id": message_id, "error": error})
+
+        turn = await self._run(core.finish_route, plan, answer=answer, error=error,
+                               latency_ms=latency_ms, judge=self.judge,
+                               router=self.router)
+        d = turn.decision
+        logger.debug("route.decided", extra={
+            "thread_id": thread_id, "message_id": message_id, "action": d.action,
+            "confidence": d.confidence, "decided_by": d.decided_by})
+        return turn
+
+    async def record(self, turn: Turn, final_answer: str) -> Turn:
+        """Save the turn with final_answer and return it as stored.
+
+        Safe to call again with the same Turn: once it is stored, the stored
+        turn is returned and nothing is written (the first answer wins). If
+        other turns were saved since routing, the same target is kept and only
+        the action is recomputed (decision.stale). Never routes again.
+        """
+        await self._enter()
+        check_text(final_answer, "final_answer")
+        ids = {"thread_id": turn.thread_id, "message_id": turn.message_id}
+        for attempt in range(1, RECORD_ATTEMPTS + 1):
+            snap = await self.store.load(turn.thread_id)
+            plan = await self._run(core.plan_record, snap, turn, final_answer,
+                                   router=self.router)
+            if plan.duplicate is not None:
+                logger.info("record.duplicate", extra={
+                    **ids, "answer_matches": plan.duplicate.answer == final_answer})
+                return plan.duplicate
+            try:
+                await self.store.save_turn(
+                    turn.thread_id, plan.tree_meta, plan.nodes, plan.stickers,
+                    expected_version=plan.expected_version)
+            except StoreConflict:
+                logger.info("record.conflict_retry", extra={**ids, "attempt": attempt})
+                continue
+            d = plan.decision
+            if d.stale:
+                logger.info("record.stale", extra={
+                    **ids, "base_version": d.base_version,
+                    "saved_version": d.saved_version,
+                    "reclassified_from": d.reclassified_from})
+            logger.debug("record.saved", extra={**ids, "saved_version": d.saved_version})
+            return plan.turn
+        logger.warning("record.gave_up", extra={**ids, "attempts": RECORD_ATTEMPTS})
+        raise StoreConflict(
+            f"turn {turn.message_id} not saved after {RECORD_ATTEMPTS} conflicts; "
+            "calling record() again with the same Turn is safe"
+        )
+
+    async def add_message(
+        self,
+        prompt: str,
+        assistant_message: Optional[str] = None,
+        *,
+        thread_id: Optional[str] = None,
+        message_id: Optional[str] = None,
+        reply_to: Optional[str] = None,
+        new_topic: bool = False,
+    ) -> Turn:
+        """route(), then the reply (assistant_message, or this object's model
+        on turn.messages), then record(). The reply is turn.answer."""
+        turn = await self.route(prompt, thread_id=thread_id, message_id=message_id,
+                                reply_to=reply_to, new_topic=new_topic)
+        if turn.replayed:
+            return turn
+        if assistant_message is None:
+            assistant_message = await self.llm.areply(turn.messages)
+        return await self.record(turn, assistant_message)
+
+    # ------------------------------------------------------------ readable views
+    # labels: U<n> = n-th user message of the thread, A<n> = its reply
+
+    async def show_tree(self, thread_id: Optional[str] = None) -> str:
+        """The thread with U<n>/A<n> labels, placement marks and the active leaf."""
+        await self._enter()
+        tree = await self._tree(thread_id)
+        return await self._run(display.render_tree, tree)
+
+    async def show_subtree(self, message_id: str, thread_id: Optional[str] = None) -> str:
+        """The subtree under one message."""
+        await self._enter()
+        tree = await self._tree(thread_id)
+        return await self._run(display.render_tree, tree, root_id=message_id)
+
+    async def describe(self, turn: Turn) -> str:
+        """One line for a turn, e.g. '↳ continue under A1'."""
+        await self._enter()
+        tree = await self._tree(turn.thread_id)
+        placed = turn.message_id if turn.message_id in tree.messages else None
+        return await self._run(display.describe, tree, turn.decision, placed)
+
+    async def explain(self, turn: Turn) -> str:
+        """A turn's decision in full: cues, checks, scores, stale re-apply."""
+        await self._enter()
+        tree = await self._tree(turn.thread_id)
+        return await self._run(display.explain, tree, turn.decision)
+
+    async def message_id(self, label: str, thread_id: Optional[str] = None) -> Optional[str]:
+        """The message id for a label like 'A3', or None."""
+        await self._enter()
+        tree = await self._tree(thread_id)
+        return await self._run(display.message_id, tree, label)
+
+    async def export_viewer_html(self, path, thread_id: Optional[str] = None) -> None:
+        """Write a self-contained static HTML page of one thread."""
+        from .viewer import render_static_html
+
+        await self._enter()
+        thread_id = check_id(self.thread_id if thread_id is None else thread_id, "thread_id")
+        snap = await self.store.load(thread_id) or core.build_tree(None, thread_id).to_dict()
+
+        def write() -> None:
+            Path(path).parent.mkdir(parents=True, exist_ok=True)
+            Path(path).write_text(render_static_html(snap), encoding="utf-8")
+
+        await self._run(write)
+
+    # ------------------------------------------------------------ viewer
+
+    def _providers(self, threads: Optional[list[str]]):
+        """(snapshot, version, load_thread) for the viewer (§12)."""
+        from .viewer.providers import store_providers
+
+        return store_providers(
+            self.store, threads,
+            hint="viewer_app(threads=[...]) or BranchingChat(viewer_threads=[...])")
+
+    def viewer_app(self, threads: Optional[Iterable[str]] = None):
+        """An ASGI app of the viewer, to mount in your web app, e.g.
+        app.mount('/branchy', chat.viewer_app()). threads limits it to those
+        thread ids. It has no authentication."""
+        from .viewer import asgi_app
+
+        threads = (self._viewer_threads if threads is None
+                   else [check_id(t, "thread_id") for t in threads])
+        snapshot, version, load_thread = self._providers(threads)
+        return asgi_app(snapshot, self._viewer_refresh, version, load_thread)
+
+    async def start_viewer(self) -> None:
+        """Start the standalone HTML viewer on this loop (idempotent). It
+        stops when the loop ends."""
+        await self._enter()
+        await self._start_viewer(policy="allow")
+
+    async def _start_viewer(self, policy: str) -> None:
         if self._viewer is not None:
             return
-        if self._viewer_policy == "deny":
-            logger.info(
-                "branchy viewer: standalone viewer denied by "
-                "viewer_policy='deny'"
-            )
+        if policy == "deny":
+            logger.info("branchy viewer: denied by viewer_policy='deny'")
             return
-        if self._viewer_policy == "auto":
+        if policy == "auto":
             from .viewer.server import _web_server_detected
 
             if _web_server_detected():
                 logger.warning(
-                    "branchy viewer: standalone viewer suppressed — web "
-                    "server process detected; mount chat.viewer_app() "
-                    "instead (or viewer_policy='allow')"
-                )
+                    "branchy viewer: standalone viewer suppressed: a web server "
+                    "module is loaded; mount chat.viewer_app() instead (or "
+                    "viewer_policy='allow')")
                 return
         from .viewer import TreeViewer
 
-        self._viewer = TreeViewer(
-            self._snapshot_provider(),
-            version_provider=self._version_provider(),
-            host=self._viewer_host,
-            port=self._viewer_port,
-            refresh_seconds=self._viewer_refresh,
-        )
-        self._viewer.start()
-        print(f"branchy viewer: {self._viewer.url}", file=sys.stderr)
+        snapshot, version, load_thread = self._providers(self._viewer_threads)
+        viewer = TreeViewer(snapshot, host=self._viewer_host, port=self._viewer_port,
+                            refresh_seconds=self._viewer_refresh,
+                            version_provider=version, thread_provider=load_thread)
+        await viewer.start()
+        if viewer.url is not None:
+            self._viewer = viewer
+            print(f"branchy viewer: {viewer.url}", file=sys.stderr)
 
-    def stop_viewer(self) -> None:
-        """Stop the viewer server if running."""
+    async def stop_viewer(self) -> None:
+        """Stop the standalone viewer if it runs."""
         if self._viewer is not None:
-            self._viewer.stop()
-            self._viewer = None
-
-    def viewer_app(self, kind: Literal["asgi", "wsgi"] = "asgi"):
-        """A mountable viewer app bound to this tree's snapshot.
-
-        Mount it inside your web app instead of running the standalone
-        server, e.g. app.mount('/branchy', chat.viewer_app()).
-        """
-        if kind == "asgi":
-            from .viewer import asgi_app
-
-            app = asgi_app(self._snapshot_provider(), self._viewer_refresh,
-                           self._version_provider())
-        elif kind == "wsgi":
-            from .viewer import wsgi_app
-
-            app = wsgi_app(self._snapshot_provider(), self._viewer_refresh,
-                           self._version_provider())
-        else:
-            raise ValueError(f"unknown viewer app kind: {kind!r}")
-        logger.info(
-            "branchy viewer app created; mount it on your web app "
-            "(e.g. app.mount('/branchy', chat.viewer_app()))"
-        )
-        return app
-
-    def close(self) -> None:
-        """Release resources (the viewer server and store connections)."""
-        self.stop_viewer()
-        if self.store is not None:
-            self.store.close()
+            viewer, self._viewer = self._viewer, None
+            await viewer.stop()
 
     @property
     def viewer_url(self) -> Optional[str]:
         return self._viewer.url if self._viewer is not None else None
-
-    def export_viewer_html(self, path) -> None:
-        """Write a self-contained static HTML snapshot of the tree."""
-        from .viewer import render_static_html
-
-        Path(path).parent.mkdir(parents=True, exist_ok=True)
-        Path(path).write_text(
-            render_static_html(self.tree.snapshot()), encoding="utf-8"
-        )
-
-    def add_message(
-        self,
-        user_message: str,
-        assistant_message: Optional[str] = None,
-        *,
-        reply_to: Optional[str] = None,
-        new_topic: bool = False,
-    ) -> str:
-        """Route a user message, generate (or take) the reply, store both, and
-        return the new user message id.
-
-        reply_to: place the message under this assistant message id (explicit,
-        no routing). new_topic: start a new topic (explicit). Otherwise the
-        router decides; see chat.last_decision for why.
-        """
-
-        self._sync()
-        decision = self._route(user_message, reply_to, new_topic)
-
-        if assistant_message is None:
-            history: list[dict] = []
-            if decision.target_message_id:
-                for node in self.tree.get_path_to_root(decision.target_message_id):
-                    history.append(
-                        {"role": node.node_type, "content": node.content}
-                    )
-            assistant_message = self.llm.reply(history, user_message)
-
-        message_id = self._add_and_persist(
-            user_message, assistant_message, decision, reply_to, new_topic
-        )
-        return message_id
-
-    def __enter__(self) -> "BranchingChat":
-        return self
-
-    def __exit__(self, *exc) -> None:
-        self.close()
-
-    def _route(
-        self, user_message: str, reply_to: Optional[str], new_topic: bool
-    ) -> RoutingDecision:
-        decision = self.router.route(
-            self.tree, user_message, reply_to=reply_to, new_topic=new_topic
-        )
-        return self.routing_judge.review(
-            self.tree, user_message, decision, self.router
-        )
-
-    def _sync(self) -> None:
-        """Reload the in-memory tree when the store moved ahead (other
-        processes/workers sharing the file)."""
-        if self.store is None:
-            return
-        if self.store.version(self.tree.tree_id) != self.tree.version:
-            snap = self.store.load(self.tree.tree_id)
-            if snap:
-                self.tree = ConversationTree.from_dict(snap)
-
-    def _add_and_persist(
-        self,
-        user_message: str,
-        assistant_message: str,
-        decision: RoutingDecision,
-        reply_to: Optional[str] = None,
-        new_topic: bool = False,
-    ) -> str:
-        expected = self.tree.version
-        message_id = self._apply(user_message, assistant_message, decision)
-        if self.store is None:
-            return message_id
-        try:
-            self._save(message_id, expected)
-        except StoreConflict:
-            # someone else wrote first: reload, re-route, reuse the reply,
-            # retry once
-            snap = self.store.load(self.tree.tree_id)
-            if snap:
-                self.tree = ConversationTree.from_dict(snap)
-            decision = self._route(user_message, reply_to, new_topic)
-            expected = self.tree.version
-            message_id = self._apply(user_message, assistant_message, decision)
-            self._save(message_id, expected)
-        return message_id
-
-    def _apply(
-        self, user_message: str, assistant_message: str, decision: RoutingDecision
-    ) -> str:
-        message_id = self.tree.add_message(
-            user=user_message,
-            assistant=assistant_message,
-            parent_message_id=decision.target_message_id,
-            tentative=decision.tentative,
-            routing=decision.model_dump(),
-        )
-        self.tree.refresh_stickers()
-        self.last_decision = decision
-        self.last_message_id = message_id
-        return message_id
-
-    def _save(self, message_id: str, expected: int) -> None:
-        user_node = self.tree.messages[message_id]
-        assistant_node = self.tree.messages[user_node.child_message_ids[0]]
-        self.store.save_turn(
-            self.tree.tree_id,
-            {"seq": self.tree.seq, "active_root_id": self.tree.active_root_id},
-            [user_node.model_dump(), assistant_node.model_dump()],
-            [st.model_dump() for st in self.tree.stickers.values()],
-            expected_version=expected,
-        )
-
-    # ---- human-readable views (labels: U<n> = n-th user message, A<n> = its reply)
-
-    @property
-    def last_reply(self) -> Optional[str]:
-        """The assistant reply to the last added message."""
-        if self.last_message_id is None:
-            return None
-        node = self.tree.messages[self.last_message_id]
-        return self.tree.messages[node.child_message_ids[0]].content
-
-    def show_tree(self) -> str:
-        """The whole tree with U<n>/A<n> labels, placement marks and the active leaf."""
-        return display.render_tree(self.tree)
-
-    def show_subtree(self, message_id: str) -> str:
-        """The subtree under one message."""
-        return display.render_tree(self.tree, root_id=message_id)
-
-    def describe(self, decision: Optional[RoutingDecision] = None) -> str:
-        """One line for a decision (default: the last), e.g. '↳ continue under A1'."""
-        decision = decision or self.last_decision
-        if decision is None:
-            return "no routing yet"
-        placed = self.last_message_id if decision is self.last_decision else None
-        return display.describe(self.tree, decision, placed)
-
-    def explain(self, decision: Optional[RoutingDecision] = None) -> str:
-        """A decision in full (default: the last): cues, checks and scores."""
-        return display.explain(self.tree, decision or self.last_decision)
-
-    def message_id(self, label: str) -> Optional[str]:
-        """The message id for a label like 'A3', or None."""
-        return display.message_id(self.tree, label)

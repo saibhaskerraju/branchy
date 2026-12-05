@@ -1,0 +1,12 @@
+{
+  "project set": {
+    "exact": 63,
+    "loss": 1,
+    "tent": 21
+  },
+  "short answers": {
+    "exact": 20,
+    "loss": 1,
+    "tent": 3
+  }
+}

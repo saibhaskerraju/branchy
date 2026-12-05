@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import pytest
 
-from branchy import RouterConfig, ThreadRouter
+from branchy import ConversationTree, RouterConfig, ThreadRouter
 
 from conftest import Script
 
@@ -168,10 +168,10 @@ def test_decisions_are_deterministic(router):
         for d in s.decisions:
             dump = d.model_dump()
             dump["target_message_id"] = index.get(d.target_message_id)
-            dump["thread_id"] = index.get(d.thread_id)
+            dump["topic_id"] = index.get(d.topic_id)
             for c in dump["candidates"]:
                 c["node_id"], c["root_id"] = index[c["node_id"]], index[c["root_id"]]
-            for t in dump["threads"]:
+            for t in dump["topics"]:
                 t["root_id"] = index[t["root_id"]]
             for g in dump["gates"]:
                 g["note"] = ""
@@ -295,3 +295,84 @@ def test_return_cue_without_matching_words_is_not_new(script: Script):
     d = script.say("can you describe the first one?", "The first step is the Dockerfile.")
     assert "RETURN" in d.cues
     assert d.action != "NEW"
+
+
+# ------------------------------------------------------------ bounded memo
+
+def _scenario_turns(n_convs: int = 6):
+    import json
+    from pathlib import Path
+
+    scen = Path(__file__).resolve().parents[1] / "eval" / "scenarios" / "handwritten.json"
+    return [t for conv in json.loads(scen.read_text("utf-8"))[:n_convs]
+            for t in conv["turns"]]
+
+
+def _route_all(router: ThreadRouter, turns) -> str:
+    """Every decision as JSON, with message ids (random uuids) replaced by
+    the order they were created in, so two runs can be compared."""
+    import json
+
+    tree = ConversationTree(tree_id="memo")
+    out = []
+    for turn in turns:
+        d = router.route(tree, turn["user"])
+        tree.add_message(turn["user"], turn["assistant"],
+                         parent_message_id=d.target_message_id)
+        out.append(d.model_dump())
+    text = json.dumps(out, sort_keys=True)
+    for n in tree.messages.values():  # full ids, then the short ids in notes
+        text = text.replace(n.message_id, f"#{n.created_seq}")
+    for n in tree.messages.values():
+        text = text.replace(n.message_id[:8], f"#{n.created_seq}")
+    return text
+
+
+def test_memo_is_bounded_and_decisions_unchanged():
+    """A tiny memo evicts constantly; every decision must still match."""
+    turns = _scenario_turns()
+    small = ThreadRouter(memo_size=3)
+    big = ThreadRouter()
+    assert _route_all(small, turns) == _route_all(big, turns)
+    assert len(small._features) == 3
+    assert len(big._features) > 3
+
+
+def test_memo_size_must_be_positive():
+    with pytest.raises(ValueError):
+        ThreadRouter(memo_size=0)
+
+
+def test_memo_is_keyed_per_thread():
+    """The same message id in two threads must not share features."""
+    router = ThreadRouter()
+    t1, t2 = ConversationTree(tree_id="a"), ConversationTree(tree_id="b")
+    t1.add_message("How do I index a Postgres table?",
+                   "Use CREATE INDEX on the column you filter by.")
+    t2.add_message("What should I plant in spring?",
+                   "Tomatoes and basil do well once frost has passed.")
+    # give both assistant nodes the same id, as caller ids may collide
+    for t in (t1, t2):
+        (aid,) = [m for m, n in t.messages.items() if n.node_type == "assistant"]
+        node = t.messages.pop(aid)
+        node.message_id = "A1"
+        t.messages["A1"] = node
+    f1 = router._node_features(t1, "A1")
+    f2 = router._node_features(t2, "A1")
+    assert f1.terms != f2.terms
+
+
+def test_refresh_stickers_with_router_terms_matches_default():
+    router = ThreadRouter(memo_size=5)
+    tree = ConversationTree(tree_id="s")
+    for turn in _scenario_turns():
+        d = router.route(tree, turn["user"])
+        tree.add_message(turn["user"], turn["assistant"],
+                         parent_message_id=d.target_message_id)
+    tree.refresh_stickers()
+    expected = {k: v.text for k, v in tree.stickers.items()}
+    fresh = ConversationTree.from_dict(tree.to_dict())
+    fresh.stickers.clear()
+    fresh.refresh_stickers(terms_of=router.terms_of)
+    assert {k: v.text for k, v in fresh.stickers.items()} == expected
+    assert len(router._terms) == 5
