@@ -86,6 +86,24 @@ def _build(thread_id: str, meta: tuple, node_rows: list, sticker_rows: list) -> 
                     nodes, stickers)
 
 
+async def _set_wal(conn: aiosqlite.Connection, budget_s: float = 30.0) -> None:
+    """PRAGMA journal_mode=WAL, retried while the file is locked. Switching a
+    new file to WAL needs an exclusive lock and SQLite does not apply the busy
+    timeout to it, so processes opening a fresh file together would otherwise
+    fail at once with "database is locked"."""
+    loop = asyncio.get_running_loop()
+    deadline, delay = loop.time() + budget_s, 0.01
+    while True:
+        try:
+            await conn.execute("PRAGMA journal_mode=WAL")
+            return
+        except sqlite3.OperationalError as exc:
+            if "locked" not in str(exc) or loop.time() + delay > deadline:
+                raise
+        await asyncio.sleep(delay)
+        delay = min(delay * 2, 0.5)
+
+
 class SQLiteStore:
     """A TreeStore in one SQLite file. Bound to the event loop of its first
     call, like the BranchingChat that owns it."""
@@ -121,7 +139,7 @@ class SQLiteStore:
             os.makedirs(os.path.dirname(os.path.abspath(self.path)), exist_ok=True)
             conn = await self._open()
             try:
-                await conn.execute("PRAGMA journal_mode=WAL")
+                await _set_wal(conn)
                 await conn.execute("PRAGMA synchronous=NORMAL")
             except BaseException:
                 await conn.close()

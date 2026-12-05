@@ -27,6 +27,14 @@ def check_id(value: str, name: str = "message_id") -> str:
     return value
 
 
+def check_text(value: str, name: str) -> str:
+    """value if it can be stored, else ValueError. A NUL character is refused
+    on every store: Postgres TEXT cannot hold it, and the stores must agree."""
+    if "\x00" in value:
+        raise ValueError(f"{name} contains a NUL character (\\x00), which cannot be stored")
+    return value
+
+
 def to_history(tree: ConversationTree, target_id: Optional[str]) -> list[dict]:
     """The branch ending at target_id as [{"role", "content"}], oldest first.
     Empty for a new topic (target_id None)."""

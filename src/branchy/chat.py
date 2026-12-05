@@ -29,7 +29,7 @@ from .router import RouterConfig, ThreadRouter
 from .router.judge import RoutingJudge
 from .stores import SQLiteStore, StoreConflict, TreeStore
 from .tree import ConversationTree
-from .turn import Turn, check_id
+from .turn import Turn, check_id, check_text
 
 logger = logging.getLogger("branchy")
 
@@ -140,7 +140,7 @@ class BranchingChat:
             None, functools.partial(fn, *args, **kwargs))
 
     async def _tree(self, thread_id: Optional[str]) -> ConversationTree:
-        thread_id = check_id(thread_id or self.thread_id, "thread_id")
+        thread_id = check_id(self.thread_id if thread_id is None else thread_id, "thread_id")
         snap = await self.store.load(thread_id)
         return await self._run(core.build_tree, snap, thread_id)
 
@@ -175,8 +175,10 @@ class BranchingChat:
         new_topic: start a new topic (explicit).
         """
         await self._enter()
-        thread_id = check_id(thread_id or self.thread_id, "thread_id")
-        message_id = check_id(message_id or str(uuid.uuid4()), "message_id")
+        thread_id = check_id(self.thread_id if thread_id is None else thread_id, "thread_id")
+        message_id = check_id(str(uuid.uuid4()) if message_id is None else message_id,
+                              "message_id")
+        check_text(prompt, "prompt")
         snap = await self.store.load(thread_id)
         plan = await self._run(core.plan_route, snap, thread_id, prompt,
                                message_id=message_id, reply_to=reply_to,
@@ -222,6 +224,7 @@ class BranchingChat:
         the action is recomputed (decision.stale). Never routes again.
         """
         await self._enter()
+        check_text(final_answer, "final_answer")
         ids = {"thread_id": turn.thread_id, "message_id": turn.message_id}
         for attempt in range(1, RECORD_ATTEMPTS + 1):
             snap = await self.store.load(turn.thread_id)
@@ -311,7 +314,7 @@ class BranchingChat:
         from .viewer import render_static_html
 
         await self._enter()
-        thread_id = check_id(thread_id or self.thread_id, "thread_id")
+        thread_id = check_id(self.thread_id if thread_id is None else thread_id, "thread_id")
         snap = await self.store.load(thread_id) or core.build_tree(None, thread_id).to_dict()
 
         def write() -> None:

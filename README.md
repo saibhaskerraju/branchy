@@ -129,11 +129,55 @@ python -m branchy.viewer --store postgresql://... --thread support-42
 
 ## Limitations
 
-- English cue phrases only.
-- Returning to a topic after a detour is unreliable (48% on TopiOCQA); use `reply_to=`.
-- Automatic forks are often wrong; use `reply_to=` to fork explicitly.
-- Each `TENTATIVE` placement adds one short LLM call (about 1 s).
+These numbers come from the routing rules alone (no LLM check), measured on
+real conversations from TopiOCQA, QReCC, MultiWOZ 2.2 and oasst2
+([report](https://github.com/saibhaskerraju/branchy/blob/master/REPORT.md)).
+The LLM check reviews only `TENTATIVE` placements. The cases marked `FIRM`
+below never reach it, so enabling the LLM does not change them.
+
+**Conversations branchy places poorly.** Each workaround places the message
+explicitly.
+
+| Conversation | What happens | Workaround |
+|---|---|---|
+| A bare question word as the whole message: "why?", "how?", "what?", "when?", "who?", "where?" | Starts a new topic every time (300 of 300), `FIRM`, so the reply gets no history. "how come?" does the same 80% of the time. Longer forms ("why is that?", "how so?", "tell me more") continue as expected. | `reply_to=` the previous answer |
+| Returning to a topic after unrelated messages | The earlier topic's history is kept 45–53% of the time. A bare cue ("Going back to the earlier question, …") lowers this to 20–25%. Naming the topic ("Back to Dunkirk: …") raises it to 73–80%. | `reply_to=`, or name the topic |
+| Two topics interleaved in one thread | 81–84% of messages get the right parent, against 94–96% for a single topic. | one `thread_id` per conversation |
+| Interleaved topics that share words ("Homer Simpson" and "Bart Simpson") | 75% get the right parent; only 41% of switches between the two topics are placed right. | `reply_to=` |
+| Task dialogues that move between domains (hotel, then taxi, then restaurant) | 74% get the right parent. A request in a new domain usually stays attached to the current one. | `new_topic=True` |
+| Branching off an earlier answer | The router did not fork once in 635 messages from real branching conversations (oasst2); 56% got the right parent. | `reply_to=` to fork |
+| A message containing "new question", "new topic" or "start a new topic", even inside pasted text | Starts a new topic, `FIRM`. | `reply_to=` |
+| Follow-ups in another language, stack traces, very long pastes (10K tokens) | Start a new topic, `FIRM`. The cue phrases are English only. | `reply_to=` |
+
+**Input**
+
+- `thread_id` and `message_id` must match `^[A-Za-z0-9._:-]{1,128}$`. An
+  empty string raises `ValueError`; it is not replaced by the default thread.
+- A NUL character (`\x00`) in a prompt or answer raises `ValueError` on
+  every store, because PostgreSQL cannot store it.
 - One reply per message.
+
+**Speed and scale**
+
+- Every call reads and rebuilds the whole thread, so time grows with the
+  thread's length. Measured p50 times, SQLite to PostgreSQL:
+
+  | Turns in thread | `route()` | `record()` |
+  |--:|--:|--:|
+  | 1,000 | 85–92 ms | 33–53 ms |
+  | 5,000 | 615–680 ms | 460–510 ms |
+
+- Routing is CPU-bound: one process handles about 50–70 turns per second,
+  however many threads run at once. Add processes to scale.
+- Each `TENTATIVE` placement adds one LLM call (about 1 s). On the datasets
+  above, 17–37% of messages were `TENTATIVE`. If the call fails or times
+  out, the rules' placement is kept.
+- When several writers save to the same thread at once, `record()` retries
+  a version conflict 5 times, then raises `StoreConflict`. Calling
+  `record()` again with the same `Turn` is safe.
+- The viewer reloads every shown thread in full when anything changes. With
+  1,000 threads of 10 turns, one refresh is a 7 MB response that takes 0.6 s
+  on SQLite and 1.7 s on PostgreSQL.
 
 ## API
 

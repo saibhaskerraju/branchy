@@ -156,8 +156,12 @@ class PostgresStore:
             if self._ready:
                 return self._pool
             if self._pool is None:
+                # check: a connection the server dropped while idle (restart,
+                # failover, proxy timeout) is replaced on checkout, not handed
+                # to a call that would then fail
                 pool = AsyncConnectionPool(self.conninfo, min_size=self._min_size,
-                                           max_size=self._max_size, open=False)
+                                           max_size=self._max_size, open=False,
+                                           check=AsyncConnectionPool.check_connection)
                 await pool.open()
                 self._pool = pool
             async with self._pool.connection() as conn:

@@ -99,12 +99,19 @@ def _node_detail(multi: dict, thread_id: str, node_id: str) -> Optional[dict]:
 
 
 def render_static_html(snapshot: dict) -> str:
-    """The viewer page with the snapshot inlined; no fetches at runtime."""
+    """The viewer page with the snapshot inlined; no fetches at runtime.
+
+    The data block goes before the page script, which reads it when it runs.
+    In the JSON, <, > and & are written as \\u escapes, so no message text
+    ("</script>", "<!--<script>") can change how the HTML parser reads the
+    block; JSON.parse gives the same strings back.
+    """
+    data = (json.dumps(snapshot).replace("<", "\\u003c").replace(">", "\\u003e")
+            .replace("&", "\\u0026"))
     return HTML.replace(
-        "</body>",
-        '<script id="snapshot" type="application/json">'
-        + json.dumps(snapshot).replace("</", "<\\/")
-        + "</script>\n</body>",
+        "</main>",
+        '</main>\n<script id="snapshot" type="application/json">' + data + "</script>",
+        1,
     ).replace(_REFRESH_PLACEHOLDER, "0")
 
 

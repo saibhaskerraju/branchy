@@ -172,7 +172,9 @@ async def test_export_viewer_html(tmp_path, fake_llm):
         out = tmp_path / "v" / "page.html"
         await chat.export_viewer_html(out)
     html = out.read_text("utf-8")
-    assert "<\\/script> carefully" in html and "Use </script>" not in html
+    assert "\\u003c/script\\u003e carefully" in html and "Use </script>" not in html
+    # the data block comes before the page script that reads it
+    assert html.index('id="snapshot"') < html.index("(function ()")
 
 
 def test_refresh_stickers_matches_build_sticker():

@@ -253,10 +253,27 @@ class RoutingJudge:
         })
 
 
+# "A" and "I" followed by a lower-case word are the English article and
+# pronoun ("A new topic.", "I think B"), not option letters.
+_WORD_LETTER = re.compile(r"[AI] +[a-z]")
+
+
 def _parse_letter(answer: str, n_topics: int) -> Optional[str]:
-    """The first standalone option letter in the answer, if valid."""
+    """The option letter in the answer, if valid; None if there is none.
+
+    A bare letter in any case ("b", "**B**", "(B).") is taken as is. In
+    prose, only capital letters standing alone count, and the article "A" and
+    pronoun "I" are skipped, so "It is a new topic." has no letter (the
+    rules' decision stays) instead of being read as option A.
+    """
     valid = set(_LETTERS[:n_topics]) | {_NEW_LETTER}
-    for m in re.finditer(r"\b([A-Z])\b", answer.strip().upper()):
+    text = answer.strip()
+    bare = re.sub(r"[^A-Za-z]", "", text)
+    if len(bare) == 1:
+        return bare.upper() if bare.upper() in valid else None
+    for m in re.finditer(r"\b([A-Z])\b", text):
+        if _WORD_LETTER.match(text, m.start()):
+            continue
         if m.group(1) in valid:
             return m.group(1)
     return None

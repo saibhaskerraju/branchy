@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import Counter
 from datetime import datetime, timezone
 from typing import Callable, Optional
 import threading
@@ -146,13 +147,16 @@ class ConversationTree:
             }
             roots = self.get_root_messages()
             topic_ids = {r.message_id for r in roots} | self.stickers.keys()
+            # how many topics contain each term, counted once for all topics
+            doc_freq = Counter(t for r in topic_ids for t in set(tokens.get(r, ())))
             for root in roots:
                 rid = root.message_id
                 text = sticker_text(
                     root,
                     by_root.get(rid, []),
                     tokens.get(rid, []),
-                    [tokens.get(r, []) for r in topic_ids if r != rid],
+                    [],
+                    doc_freq=doc_freq,
                 )
                 existing = self.stickers.get(root.message_id)
                 last_used = existing.last_used_seq if existing else 0

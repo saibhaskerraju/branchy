@@ -8,6 +8,7 @@ from __future__ import annotations
 import re
 from collections import Counter
 from dataclasses import dataclass
+from typing import Optional
 
 from .porter import stem
 
@@ -236,13 +237,22 @@ def top_keywords(
     thread_tokens: list[str],
     other_threads_tokens: list[list[str]],
     k: int = 8,
+    *,
+    doc_freq: Optional[Counter] = None,
 ) -> list[str]:
-    """TF in this thread x 1/(1 + threads containing term); ties by (-score, token)."""
+    """TF in this thread x 1/(1 + other threads containing term); ties by
+    (-score, token).
+
+    doc_freq: optional, how many threads contain each term, this thread
+    included. When given, other_threads_tokens is not read; the result is the
+    same, without re-reading every other thread for each thread."""
     tf = Counter(thread_tokens)
-    other_sets = [set(doc) for doc in other_threads_tokens]
+    if doc_freq is None:
+        doc_freq = Counter(t for doc in other_threads_tokens for t in set(doc))
+        doc_freq.update(tf.keys())
     scored = []
     for term, count in tf.items():
-        containing = sum(1 for doc in other_sets if term in doc)
+        containing = doc_freq[term] - 1  # this thread contains every term of tf
         scored.append((count / (1 + containing), term))
     scored.sort(key=lambda item: (-item[0], item[1]))
     return [term for _, term in scored[:k]]
