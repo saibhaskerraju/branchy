@@ -1,59 +1,88 @@
 # branchy test report
 
-Results of the test plan in [docs/test-plan.md](docs/test-plan.md), run on
-2026-12-04 against `branchy-chat` 0.6.0 (branch `step1-ci-baseline`, commit
-`19e984d` plus the test code in this change). Python 3.12.16, PostgreSQL
-16.16 (compose `postgres` service), SQLite 3 via aiosqlite, headless Chromium
-159 via Playwright.
+Results of the test plan in [docs/test-plan.md](docs/test-plan.md) for
+`branchy-chat` 0.6.0 (branch `step1-ci-baseline`).
 
-Run settings (the plan's defaults, section 9):
+- **Environment:** Python 3.12.16, PostgreSQL 16.16, SQLite 3 via
+  aiosqlite, headless Chromium 159 via Playwright.
+- **Datasets:** TopiOCQA, QReCC, MultiWOZ 2.2 and oasst2, up to 500
+  conversations each, seed `20261204`.
 
-- **Routing:** rules only. No LLM was called, so TENTATIVE placements stay
-  as the rules chose them.
-- **Size:** up to 500 conversations per dataset, seed `20261204`.
-- **Datasets:** TopiOCQA, QReCC, MultiWOZ 2.2 and oasst2. IRC and TIAGE were
-  not run.
-- **Report:** this Markdown file.
+How to read it:
+
+- **Sections 2–10 (2026-12-04):** rules only, before any fix. Tables there
+  that show `xfail` or the old `record()` times describe that state.
+- **Section 11 (2026-12-05):** the fixes, and the results after them.
+- **Section 12 (2026-12-05):** the same checks with the LLM on
+  (gpt-5.4-mini).
 
 ## 1. Summary
 
-**Storage and concurrency held in every test: no turn was lost, duplicated
-or partly saved.** That covers random Hypothesis sequences on both stores,
-SIGKILL during saves, cancellation at random moments, a Postgres backend
-killed mid-transaction, and 64 concurrent writers on one thread. SQLite and
-Postgres produced byte-identical trees for 11,146 replayed dataset turns.
+**Data is safe.** No turn was lost, duplicated or partly saved in any test.
+That covers:
 
-**Nine bugs were found**, none of them data loss (section 9). The most
-serious:
+- random operation sequences on both stores;
+- killed processes and cancelled saves;
+- a Postgres connection killed mid-save;
+- 64 concurrent writers on one thread;
+- live LLM calls between routing and saving.
 
-- **BUG-8:** `export_viewer_html()` produces a page that renders nothing,
-  for every thread.
-- **BUG-1:** an empty or whitespace-only message cannot be recorded; it
-  crashes with `IndexError`.
-- **BUG-3:** `thread_id=""` silently uses the shared `"default"` thread, so
-  two users' messages can mix.
-- **BUG-4:** a chatty LLM-check answer such as "It is a new topic." is read
-  as option **A**, and the LLM then overrides the rules with it.
-- **BUG-6:** after Postgres drops idle connections (restart, failover, proxy
-  timeout), the next call on each pooled connection fails.
-- **BUG-9:** `record()` recomputes every topic's sticker on every save. It
-  takes 4.2 s on a 5,000-turn thread.
+SQLite and PostgreSQL produce identical trees for 11,146 replayed turns.
 
-**All nine are now fixed** (section 11, 2026-12-05). The routing rules
-were not changed: the weaknesses below are documented in the README's
-Limitations section instead.
+**Nine bugs were found and all are fixed** (sections 9 and 11). None lost
+data. The worst were:
 
-**Routing quality depends heavily on the kind of conversation.** Single
-topics place 94–96% of messages on the right parent (TopiOCQA, QReCC).
-Interleaved topics place 81–84%. Task dialogues across domains (MultiWOZ)
-place 74%. Real user forks (oasst2) place 56%.
+- a blank static export (BUG-8);
+- a crash on blank messages (BUG-1);
+- `thread_id=""` sharing the default thread (BUG-3);
+- prose LLM answers read as option A (BUG-4);
+- failures after Postgres dropped idle connections (BUG-6);
+- 4.2 s saves on 5,000-turn threads, now 0.46 s (BUG-9).
 
-The largest measured weakness is **bare follow-up questions**. "why?",
-"how?", "what?", "when?", "who?" and "where?" start a new topic, FIRM, in
-300 of 300 real conversations. Because the decision is FIRM, the LLM check
-never sees it. Returning to a topic after a detour works about half the
-time (41–64% by distance). The router never predicted FORK on oasst2, the
-one dataset with natural forks.
+**Results after the fixes:**
+
+- 200 unit tests pass.
+- 151 stress tests pass.
+- 21 of 21 end-to-end checks pass with the real model. They cover live
+  traffic, real replies, writers sharing a thread, a wrong key, an
+  unreachable endpoint, a timeout and a burst.
+
+**Routing quality depends on the kind of conversation** (rules only,
+exact parent):
+
+| Kind of conversation | Exact parent |
+|---|--:|
+| Single topic (TopiOCQA, QReCC) | 94–96% |
+| Interleaved topics | 81–84% |
+| Task dialogues across domains (MultiWOZ) | 74% |
+| Real user forks (oasst2) | 56% |
+
+**Largest routing weaknesses (FIRM, so the LLM never sees them):**
+
+- Bare "why?", "how?" and other question words start a new topic every
+  time (300 of 300).
+- Returning to a topic after a detour keeps its history about half the
+  time.
+
+**The LLM check helps a little, and only some kinds of check help:**
+
+- Exact-parent accuracy rises by up to 4.8 points when each turn is routed
+  on the gold tree.
+- In production-like use, where branchy builds its own tree, the change is
+  −1.5 to +2.8 points.
+- In that mode, context loss gets worse on 5 of 9 sets.
+- The `reference` checks (74% of LLM calls) do net harm there; `margin` and
+  `band` checks help.
+- Recommended, not applied: review only `band` and `margin` (section 12.2).
+
+**Operational notes from the live run:**
+
+- Each LLM check takes about 1 s (p95 2 s).
+- At 16 checks at a time, 9% were rate-limited by the endpoint and quietly
+  kept the rules' placement.
+- Azure's content filter refused 7 ordinary prompts. `add_message()` raises
+  in that case.
+- Writers sharing one thread must retry `record()` on `StoreConflict`.
 
 ## 2. Datasets used
 
@@ -147,7 +176,7 @@ What the table shows:
   FIRM (section 4.4).
 - **When conversations interleave, FIRM errors triple**, from 5–7% to
   13–15%. TENTATIVE errors rise even more, from 2–3% to 22–27%. The LLM
-  check (not run) can only address the TENTATIVE ones.
+  check can only address the TENTATIVE ones (measured in section 12).
 - **MultiWOZ is the weakest realistic case.** Exact parent is 74% and NEW
   recall is 63%: a request in a new domain ("I also need a train") is
   usually attached to the current domain. Some of this is a label proxy
@@ -347,6 +376,9 @@ No decision changed in 1,000 sampled turns from QReCC and TopiOCQA under:
 
 ## 6. Pass/fail suite (plan sections 3–5)
 
+State before the fixes. After them every `xfail` below passes; see
+section 11.
+
 `make stress` (`tests/stress/`): **138 tests: 116 passed, 22 xfailed, 0 failed, 0 skipped, in 17.5 min**. Each xfail is one of the
 bugs in section 9, with a strict marker.
 
@@ -441,7 +473,7 @@ first `route()` in a fresh process for that thread.
 - **`record()` grows about quadratically:** 30× slower for 5× the turns. A
   profile of one 5,000-turn record shows 99% of the time in
   `refresh_stickers`, which recomputes `sticker_text` for all 715 topics on
-  every save (BUG-9).
+  every save (BUG-9). Fixed: 461 ms at 5,000 turns (section 11).
 
 **Throughput** (one process, one `BranchingChat`, K threads in parallel, 20
 turns each):
@@ -490,7 +522,7 @@ than retained turns. The "nothing kept in memory" claim holds. The run took
 | §1 hand audit of 100 disagreements per dataset | samples of 100 written; 20 per set audited, **by Claude, not a human** |
 | §2 confusion matrix, context loss, NEW/FORK P/R, SWITCH by detour, FIRM/TENT, bootstrap CIs | done |
 | §2 teacher-forced and free-running | done |
-| §2 rules + LLM check on a sample | **not run**: needs a model, key and budget (decision 1) |
+| §2 rules + LLM check | done on every set, section 12 |
 | §3 hard inputs, explicit placement, metamorphic | done |
 | §4 property tests, differential, concurrency, fault injection | done |
 | §4 "Postgres stopped" | simulated with `pg_terminate_backend` and an unreachable port; stopping the compose service is not possible from inside the dev container |
@@ -509,7 +541,7 @@ found on 2026-12-04.
 |---|---|---|---|---|
 | BUG-8 | High | `export_viewer_html()` / `render_static_html()` renders an empty page for any thread. The data `<script>` is inserted before `</body>`, after the page script, which runs first, finds no `#snapshot`, falls back to live mode and fetches `api/tree` (fails on `file://`). The existing unit test only checks the HTML string. | `test_viewer_hostile.py::test_static_export_renders` | put the data block before the page script, or run the script on `DOMContentLoaded` |
 | BUG-1 | Medium | A blank prompt (`""`, spaces, newlines, U+3000) cannot be recorded: `IndexError` in `sticker_text` (`''.splitlines()[0]`). Fails before writing; the thread stays usable. | `test_routing_properties.py::test_blank_prompt_is_recorded` | guard empty lines in `sticker_text`, or reject blank prompts with a `ValueError` in `route()` |
-| BUG-3 | Medium | `thread_id=""` (and `message_id=""`) are treated as "not given" (`thread_id or self.thread_id`). An app passing an empty session id writes every such user into the shared `"default"` thread. | `test_empty_thread_id_writes_to_the_default_thread` | test `is None`, then `check_id` (refuses `""`) |
+| BUG-3 | Medium | `thread_id=""` (and `message_id=""`) are treated as "not given" (`thread_id or self.thread_id`). An app passing an empty session id writes every such user into the shared `"default"` thread. | `test_empty_thread_id_writes_nothing` (renamed with the fix) | test `is None`, then `check_id` (refuses `""`) |
 | BUG-4 | Medium | The LLM check's parser upper-cases the answer, then takes the first standalone letter, so the article "a" is option **A** ("It is a new topic." → A; "I think this is a follow-up." → A). The LLM then overrides the rules with that. | `test_prose_answer_is_not_read_as_an_option_letter` | match letters case-sensitively, prefer a whole-answer match (`^\s*([A-Z])\W*$`), treat prose as unparseable |
 | BUG-6 | Medium | After Postgres closes idle connections (restart, failover, PgBouncer or cloud idle timeout), the next call on each pooled connection fails with `AdminShutdown` (4 of 4 here). No data is lost. | `test_faults.py::test_first_call_after_connection_loss_succeeds` | `AsyncConnectionPool(..., check=AsyncConnectionPool.check_connection)` |
 | BUG-9 | Medium (perf) | `record()` recomputes every topic's sticker and rewrites all sticker rows on every save; 4.2 s per record at 5,000 turns (715 topics). | `tools/stress_perf.py` latency rows | refresh only the touched topic's sticker; upsert one row |
@@ -551,6 +583,8 @@ be recorded:
 | `eval/adversarial.py` | section 3 rates |
 | `tests/stress/` | sections 3–5 pass/fail suite (`stress_helpers.py`, 7 test modules) |
 | `tools/stress_perf.py` | section 6 measurements |
+| `tools/llm_stability.py` | section 12.1: end-to-end checks with the real model |
+| `eval/real.py --llm` | section 12.2: routing quality with the LLM check |
 | `makefile` | `datasets`, `eval-real`, `adversarial`, `stress`, `perf`, `test-plan` |
 | `pyproject.toml` | `stress` marker excluded by default; dev deps `hypothesis`, `playwright`, `html5lib` |
 | `.gitignore` | `eval/scenarios-real/`, `eval/results/` |
@@ -610,3 +644,118 @@ section.
 At 5,000 turns `record()` is about 9× faster and now grows like `route()`
 (615 / 679 ms p50), roughly linearly: the whole thread is still read and
 rebuilt on every call. That cost is documented as a limitation, not fixed.
+
+## 12. Rules + LLM (2026-12-05)
+
+The same datasets and checks, with the LLM check on, as the product runs
+it. Model: `gpt-5.4-mini` on an Azure OpenAI-compatible endpoint, through
+branchy's own `LiteLLMClient` at its defaults (temperature 0,
+`JUDGE_TIMEOUT_S` = 10 s). 7,523 distinct LLM checks were made.
+
+Reproduce (needs `LLM_MODEL`, `LLM_API_KEY`, `LLM_API_BASE`):
+
+```bash
+python eval/real.py --llm          # routing quality; answers cached in eval/results/llm-cache.json
+python tools/llm_stability.py      # end-to-end checks through BranchingChat
+```
+
+### 12.1 Stability: 21 of 21 checks pass
+
+| Part | What ran | Result |
+|---|---|---|
+| Live traffic, SQLite and Postgres | 160 real conversations each (QReCC interleaved, MultiWOZ, TopiOCQA detours, oasst2), 16 at a time, `route()` + `record()`: 1,653 turns, 475 LLM checks per store | no exception; every turn stored once; every tree well formed; 0 failed checks |
+| Real replies | 90 `add_message()` calls, the model writing every reply | no exception; 90 of 90 non-empty and stored; p50 1.2 s, p95 2.2 s per call |
+| 12 writers on one thread, SQLite and Postgres | 4 processes × 3 tasks, an LLM check between `route()` and `record()` | none lost or duplicated (48 of 48) |
+| Wrong API key, unreachable endpoint, timeout | real litellm errors, no stubs | `route()` keeps the rules' placement and records the error; `add_message()` raises and stores nothing |
+| Burst | 200 `route()` calls at once, each needing a check | all returned in 4.1 s; 200 of 200 checked; no error |
+
+**Latency of one check:**
+
+- **Typical:** p50 0.7–1.0 s, p95 1.1–2.2 s.
+- **Tail:** p99 up to 4.9 s, and the slowest was 9.8 s, close to the 10 s
+  timeout. No check timed out.
+- **Messages that need no check** are unaffected: `route()` p50 32–37 ms.
+
+**Writers on one thread:**
+
+- **Almost every save is stale:** 45–46 of 48 saves, because the thread
+  moved during the LLM call.
+- **`record()` sometimes gave up:** it raised `StoreConflict` after 5
+  conflicts 2 times on SQLite and 12 times on Postgres. The test's retry of
+  `record()` then saved every turn.
+
+An app that lets several writers share one thread must retry `record()`, as
+its docstring says.
+
+**Failures seen during the 14.5-minute quality run, which ran 16 checks at a
+time:**
+
+- **Rate limiting:** 697 of 7,523 first attempts (9.3%) failed with
+  `RateLimitError`, which is the endpoint's quota. The product does not
+  retry. It quietly keeps the rules' placement for those turns, so under
+  sustained load about 1 check in 11 does nothing. The eval retried them, so
+  the accuracy below reflects the model.
+- **Azure content filter:** 7 prompts were refused with `BadRequestError`,
+  for example "what was the main aim of this plot?". For routing this is
+  harmless, because the rules are kept. A reply to such a message would be
+  refused too, so `add_message()` raises.
+- **Unreadable answers: none.** Every answer was a single letter (A 78%,
+  B 14%, N 6%, C 2%).
+
+### 12.2 Routing quality: rules vs rules + LLM
+
+Exact parent, %. Teacher-forced (tf) routes each turn on the gold tree;
+free-running routes on branchy's own tree, as in a deployment.
+
+| Set | tf rules | tf + LLM | free rules | free + LLM | free context loss, rules → + LLM |
+|---|--:|--:|--:|--:|---|
+| topiocqa/chains | 95.8 | 95.7 | 93.6 | **92.1** | 7.0 → 8.6 |
+| qrecc/chains | 94.3 | 94.9 | 91.6 | 92.0 | 9.9 → 9.4 |
+| topiocqa/interleaved | 80.8 | 85.5 | 73.7 | 75.3 | 17.0 → **20.7** |
+| topiocqa/detours | 82.5 | 85.7 | 75.5 | 76.7 | 15.6 → **19.4** |
+| qrecc/interleaved | 83.2 | 86.0 | 77.7 | 80.3 | 14.6 → 15.4 |
+| qrecc/detours | 83.8 | 86.2 | 78.9 | 80.7 | 14.2 → 15.8 |
+| multiwoz/domains | 74.3 | 77.8 | 78.5 | 81.2 | 16.1 → 14.1 |
+| oasst2/trees | 89.3 | 89.7 | 89.2 | 89.4 | 15.0 → 14.4 |
+| oasst2/forky | 55.9 | 56.9 | 57.5 | 58.9 | 20.6 → 16.7 |
+
+- **The LLM raises exact-parent accuracy on 8 of 9 sets:**
+  - teacher-forced: by up to 4.8 points;
+  - free-running: by up to 2.8 points;
+  - the exception is single-topic TopiOCQA in free-running mode, which
+    drops 1.5 points.
+- **The FIRM cases (README Limitations) are unchanged, as expected.**
+- **In free-running mode, context loss gets worse on 5 of 9 sets.** It is
+  up to 3.8 points worse on interleaved TopiOCQA. The LLM's harmful
+  overrides are mostly:
+  - a NEW topic chosen for a follow-up that needed context;
+  - a SWITCH to the wrong branch.
+- **The wrong switches grow in free-running mode.** Once the rules have
+  made a mistake, the thread has extra branches, and the LLM picks a wrong
+  one.
+
+**By kind of uncertainty** (all sets; overrides that fixed or broke a
+placement):
+
+| Kind | Checks | tf fixed / broke | free fixed / broke | Free net |
+|---|--:|---|---|--:|
+| `margin` | 1,144 | 313 / 51 | 287 / 52 | **+235** |
+| `band` | 469 | 93 / 20 | 79 / 15 | **+64** |
+| `reference` | 4,716 | 411 / 266 | 278 / 404 | **−126** |
+
+`reference` checks are 74% of all LLM calls. In free-running use they do
+net harm.
+
+**Recommendation, not applied:** check only `band` and `margin`:
+
+```python
+chat.judge = RoutingJudge(kinds=("band", "margin"), model_name=model)
+```
+
+Expected effects:
+- about 74% fewer LLM calls;
+- the 404 harmful `reference` overrides are avoided.
+
+Before changing the default, measure it free-running with
+`eval/real.py --llm`. `BranchingChat` has no constructor option for this
+today, which is why the example above replaces `chat.judge`.

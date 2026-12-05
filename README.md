@@ -13,6 +13,33 @@ topic) and sends the LLM only that branch's history.
 - Async only. Stored in SQLite, or PostgreSQL for several app instances.
 - A live HTML viewer of every conversation.
 
+## Why branchy
+
+A chat app has to choose which history to send with each new message. The
+usual choices break down when a long conversation changes topic:
+
+| Approach | What goes wrong |
+|---|---|
+| Send the whole conversation | The prompt grows with every message: more tokens, slower replies, and unrelated topics mixed into the answer. |
+| Send the last N messages | The context is lost as soon as the user returns to an earlier topic. |
+| **branchy** | Sends only the branch the new message belongs to. |
+
+- **Fast and cheap.** Rules place a message in about 35 ms (p50). The LLM
+  is asked only when the rules are unsure: 17–37% of messages in tests.
+- **Accurate on ordinary conversations.** 94–96% of messages get the right
+  parent in single-topic chats, and 81–84% with two interleaved topics
+  (see [Limitations](#limitations)).
+- **Safe.** If the LLM check fails, the rules' placement is kept. No stored
+  message was lost through crashes, dropped database connections or
+  concurrent writers.
+- **Correctable and explainable.** `reply_to=` and `new_topic=` override
+  any placement. `explain()` says why a message went where it did, and the
+  viewer shows the tree.
+
+Use it for long, multi-topic chats such as assistants, support and
+research. For short single-topic chats, sending the whole conversation is
+simpler.
+
 ## Install
 
 ```bash
@@ -129,55 +156,58 @@ python -m branchy.viewer --store postgresql://... --thread support-42
 
 ## Limitations
 
-These numbers come from the routing rules alone (no LLM check), measured on
-real conversations from TopiOCQA, QReCC, MultiWOZ 2.2 and oasst2
+Measured on real conversations from TopiOCQA, QReCC, MultiWOZ 2.2 and oasst2
 ([report](https://github.com/saibhaskerraju/branchy/blob/master/REPORT.md)).
-The LLM check reviews only `TENTATIVE` placements. The cases marked `FIRM`
-below never reach it, so enabling the LLM does not change them.
+Routing numbers are for the rules alone. Turning on the LLM check
+(gpt-5.4-mini) changed exact-parent accuracy by −1.5 to +2.8 points, with
+branchy building its own tree as in production. The check never changes
+`FIRM` placements.
 
-**Conversations branchy places poorly.** Each workaround places the message
-explicitly.
+**Conversations branchy places poorly**
 
 | Conversation | What happens | Workaround |
 |---|---|---|
-| A bare question word as the whole message: "why?", "how?", "what?", "when?", "who?", "where?" | Starts a new topic every time (300 of 300), `FIRM`, so the reply gets no history. "how come?" does the same 80% of the time. Longer forms ("why is that?", "how so?", "tell me more") continue as expected. | `reply_to=` the previous answer |
-| Returning to a topic after unrelated messages | The earlier topic's history is kept 45–53% of the time. A bare cue ("Going back to the earlier question, …") lowers this to 20–25%. Naming the topic ("Back to Dunkirk: …") raises it to 73–80%. | `reply_to=`, or name the topic |
-| Two topics interleaved in one thread | 81–84% of messages get the right parent, against 94–96% for a single topic. | one `thread_id` per conversation |
-| Interleaved topics that share words ("Homer Simpson" and "Bart Simpson") | 75% get the right parent; only 41% of switches between the two topics are placed right. | `reply_to=` |
-| Task dialogues that move between domains (hotel, then taxi, then restaurant) | 74% get the right parent. A request in a new domain usually stays attached to the current one. | `new_topic=True` |
-| Branching off an earlier answer | The router did not fork once in 635 messages from real branching conversations (oasst2); 56% got the right parent. | `reply_to=` to fork |
-| A message containing "new question", "new topic" or "start a new topic", even inside pasted text | Starts a new topic, `FIRM`. | `reply_to=` |
-| Follow-ups in another language, stack traces, very long pastes (10K tokens) | Start a new topic, `FIRM`. The cue phrases are English only. | `reply_to=` |
+| The whole message is "why?", "how?", "what?", "when?", "who?" or "where?" | New topic, `FIRM`, every time (300 of 300): the reply gets no history. "how come?": 80%. Longer forms ("why is that?", "tell me more") continue. | `reply_to=` |
+| Returning to a topic after unrelated messages | Its history is kept 45–53% of the time; 20–25% after a bare cue ("Going back to the earlier question, …"); 73–80% when the topic is named ("Back to Dunkirk: …"). | `reply_to=`, or name the topic |
+| Two topics interleaved in one thread | 81–84% right parent (94–96% for one topic). Topics that share words ("Homer Simpson", "Bart Simpson"): 75%. | one `thread_id` per conversation |
+| Task dialogues that change domain (hotel → taxi → restaurant) | 74% right parent. A request in a new domain usually stays in the current one. | `new_topic=True` |
+| Branching off an earlier answer | The router never forked on its own (0 of 635 messages from real branching conversations); 56% right parent. | `reply_to=` |
+| "new question", "new topic" or "start a new topic" anywhere in the message, even pasted text | New topic, `FIRM`. | `reply_to=` |
+| Non-English follow-ups, stack traces, pastes of 10K tokens | New topic, `FIRM` (cue phrases are English only). | `reply_to=` |
 
 **Input**
 
 - `thread_id` and `message_id` must match `^[A-Za-z0-9._:-]{1,128}$`. An
-  empty string raises `ValueError`; it is not replaced by the default thread.
-- A NUL character (`\x00`) in a prompt or answer raises `ValueError` on
+  empty string raises `ValueError`.
+- A NUL character (`\x00`) in a prompt or answer raises `ValueError`, on
   every store, because PostgreSQL cannot store it.
-- One reply per message.
+- One stored reply per message. Calling `record()` again for the same
+  message returns the first reply; there are no regenerations or edits.
 
 **Speed and scale**
 
-- Every call reads and rebuilds the whole thread, so time grows with the
-  thread's length. Measured p50 times, SQLite to PostgreSQL:
+- Every call reads and rebuilds the whole thread. p50 times, SQLite and
+  PostgreSQL:
 
   | Turns in thread | `route()` | `record()` |
   |--:|--:|--:|
   | 1,000 | 85–92 ms | 33–53 ms |
   | 5,000 | 615–680 ms | 460–510 ms |
 
-- Routing is CPU-bound: one process handles about 50–70 turns per second,
-  however many threads run at once. Add processes to scale.
-- Each `TENTATIVE` placement adds one LLM call (about 1 s). On the datasets
-  above, 17–37% of messages were `TENTATIVE`. If the call fails or times
-  out, the rules' placement is kept.
-- When several writers save to the same thread at once, `record()` retries
-  a version conflict 5 times, then raises `StoreConflict`. Calling
-  `record()` again with the same `Turn` is safe.
-- The viewer reloads every shown thread in full when anything changes. With
-  1,000 threads of 10 turns, one refresh is a 7 MB response that takes 0.6 s
-  on SQLite and 1.7 s on PostgreSQL.
+- Routing is CPU-bound: about 50–70 turns per second per process,
+  whatever the number of threads. Scale with processes.
+- 17–37% of messages are `TENTATIVE`. Each one costs an LLM call: about
+  1 s typical, 2 s at p95, 10 s at most (the timeout).
+- A failed LLM check keeps the rules' placement without raising. That
+  covers a timeout, a rate limit or a content filter. At 16 checks at a
+  time against one Azure deployment, 9% were rate-limited.
+- `add_message()` has no fallback: if the provider refuses the reply, it
+  raises and stores nothing.
+- Writers on the same thread: after 5 version conflicts `record()` raises
+  `StoreConflict`. Calling it again with the same `Turn` is safe.
+- The viewer reloads every shown thread when anything changes. For 1,000
+  threads of 10 turns that is 7 MB, taking 0.6 s on SQLite and 1.7 s on
+  PostgreSQL.
 
 ## API
 
